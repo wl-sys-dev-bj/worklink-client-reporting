@@ -55,12 +55,14 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
 
-  // Security headers compatible with AI Studio iframe embedding
+  // Security headers compatible with AI Studio iframe embedding and Firebase Auth Google popups
   app.use(
     helmet({
       frameguard: false,
       contentSecurityPolicy: false,
       crossOriginEmbedderPolicy: false,
+      crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
+      referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
     }),
   );
 

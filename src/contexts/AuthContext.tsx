@@ -66,7 +66,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       setAccessStatus('loading');
       try {
-        const emailLower = (firebaseUser.email || '').trim().toLowerCase();
+        const rawEmail = firebaseUser.email || firebaseUser.providerData?.[0]?.email || '';
+        const emailLower = rawEmail.trim().toLowerCase();
         const isVerified = firebaseUser.emailVerified;
 
         // 1. Check Admin access (bootstrapped company admin or explicit /admins/{uid} doc)
@@ -232,8 +233,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           summary: 'Administrator signed in',
         }).catch(() => undefined);
       }
-    } catch {
-      setAuthError('Sign-in was cancelled or could not be completed. Please try again.');
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/popup-blocked') {
+        setAuthError(
+          'Your browser blocked the Google sign-in popup. Please allow popups for this site and try again.',
+        );
+      } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setAuthError('Google sign-in popup was closed before completing. Please try again.');
+      } else if (code === 'auth/unauthorized-domain') {
+        setAuthError(
+          `This domain (${window.location.hostname}) is not authorized in Firebase Authentication. Add it under Authentication → Settings → Authorized domains in Firebase Console.`,
+        );
+      } else if (code === 'auth/operation-not-allowed') {
+        setAuthError(
+          'Google Sign-In is disabled in Firebase Authentication. Enable Google under Authentication → Sign-in method.',
+        );
+      } else {
+        setAuthError(
+          `Google sign-in could not be completed${code ? ` (${code})` : ''}. Please try again.`,
+        );
+      }
     }
   };
 
