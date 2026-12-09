@@ -1,0 +1,104 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return signedIn() && request.auth.token.role == 'admin';
+    }
+
+    function isActiveEmployee() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/employees/$(request.auth.uid))
+        && get(/databases/$(database)/documents/employees/$(request.auth.uid)).data.active == true
+        && get(/databases/$(database)/documents/employees/$(request.auth.uid)).data.authUid == request.auth.uid;
+    }
+
+    function ownsClient() {
+      return signedIn()
+        && resource.data.employeeUid == request.auth.uid
+        && isActiveEmployee();
+    }
+
+    function ownsNewClient() {
+      return signedIn()
+        && isActiveEmployee()
+        && request.resource.data.employeeUid == request.auth.uid
+        && request.resource.data.createdByUid == request.auth.uid;
+    }
+
+    match /employees/{employeeUid} {
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == employeeUid);
+      // Employee account/role provisioning and changes must happen on a trusted server.
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /clients/{clientId} {
+      allow get, list: if isAdmin() || ownsClient();
+      allow create: if isAdmin() || ownsNewClient();
+      allow update: if isAdmin() || (
+        ownsClient()
+        && request.resource.data.employeeUid == resource.data.employeeUid
+        && request.resource.data.employeeId == resource.data.employeeId
+        && request.resource.data.createdByUid == resource.data.createdByUid
+      );
+      // Preserve records and audit history; use an admin-controlled retention process.
+      allow delete: if isAdmin();
+
+      match /payments/{paymentId} {
+        allow read: if isAdmin() || (
+          isActiveEmployee()
+          && get(/databases/$(database)/documents/clients/$(clientId)).data.employeeUid == request.auth.uid
+        );
+        // Payment records are append-only for employees. Validate all fields in trusted
+        // server code, including amount, required referenceCode and parent ownership.
+        allow create: if isAdmin() || (
+          isActiveEmployee()
+          && request.resource.data.employeeUid == request.auth.uid
+          && request.resource.data.createdByUid == request.auth.uid
+          && get(/databases/$(database)/documents/clients/$(clientId)).data.employeeUid == request.auth.uid
+        );
+        allow update, delete: if isAdmin();
+      }
+
+      match /documents/{documentId} {
+        allow read: if isAdmin() || (
+          isActiveEmployee()
+          && resource.data.employeeUid == request.auth.uid
+          && get(/databases/$(database)/documents/clients/$(clientId)).data.employeeUid == request.auth.uid
+        );
+        allow create: if isAdmin() || (
+          isActiveEmployee()
+          && request.resource.data.employeeUid == request.auth.uid
+          && request.resource.data.uploadedByUid == request.auth.uid
+          && get(/databases/$(database)/documents/clients/$(clientId)).data.employeeUid == request.auth.uid
+        );
+        // Admin review fields must be protected by trusted server validation.
+        allow update, delete: if isAdmin();
+      }
+
+      match /adjustments/{adjustmentId} {
+        allow read: if isAdmin() || (
+          isActiveEmployee()
+          && resource.data.employeeUid == request.auth.uid
+          && get(/databases/$(database)/documents/clients/$(clientId)).data.employeeUid == request.auth.uid
+        );
+        allow create, update, delete: if isAdmin();
+      }
+    }
+
+    match /auditLogs/{logId} {
+      allow read: if isAdmin();
+      // Write audit logs through trusted server-side code only.
+      allow create, update, delete: if false;
+    }
+
+    // Default deny.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

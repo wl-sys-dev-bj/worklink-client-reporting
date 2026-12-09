@@ -1,0 +1,558 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny all unspecified paths.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Hardened Primitives
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function userEmailLower() {
+      return request.auth.token.email is string ? request.auth.token.email.lower() : '';
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        userEmailLower() == 'worklinkinternational41@gmail.com'
+        || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isActiveEmployee() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/employees/$(request.auth.uid))
+        && get(/databases/$(database)/documents/employees/$(request.auth.uid)).data.active == true
+        && get(/databases/$(database)/documents/employees/$(request.auth.uid)).data.authUid == request.auth.uid;
+    }
+
+    function expectedPaymentStatus(totalCollectionPaisa, confirmedPaidPaisa, approvedAdjustmentPaisa) {
+      return (confirmedPaidPaisa - approvedAdjustmentPaisa) <= 0
+        ? 'unpaid'
+        : ((confirmedPaidPaisa - approvedAdjustmentPaisa) >= totalCollectionPaisa ? 'fully_paid' : 'partially_paid');
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints
+    // -------------------------------------------------------------------------
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdByUid', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdByUid', 'createdAt'])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidEmployeeInvite(data) {
+      return data.keys().hasAll(['employeeId', 'employeeName', 'email', 'role', 'active', 'claimedUid', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['employeeId', 'employeeName', 'email', 'role', 'active', 'claimedUid', 'createdByUid', 'createdAt', 'updatedAt'])
+        && data.employeeId is string && data.employeeId.size() >= 2 && data.employeeId.size() <= 32 && data.employeeId.matches('^[A-Z0-9_\\-]+$')
+        && data.employeeName is string && data.employeeName.size() >= 2 && data.employeeName.size() <= 120
+        && data.email is string && data.email.size() >= 5 && data.email.size() <= 200
+        && data.role == 'employee'
+        && data.active is bool
+        && (data.claimedUid == null || isValidId(data.claimedUid))
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEmployee(data) {
+      return data.keys().hasAll(['employeeId', 'employeeName', 'email', 'authUid', 'inviteId', 'role', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['employeeId', 'employeeName', 'email', 'authUid', 'inviteId', 'role', 'active', 'createdAt', 'updatedAt'])
+        && data.employeeId is string && data.employeeId.size() >= 2 && data.employeeId.size() <= 32 && data.employeeId.matches('^[A-Z0-9_\\-]+$')
+        && data.employeeName is string && data.employeeName.size() >= 2 && data.employeeName.size() <= 120
+        && data.email is string && data.email.size() >= 5 && data.email.size() <= 200
+        && isValidId(data.authUid)
+        && isValidId(data.inviteId)
+        && data.role == 'employee'
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClientRecord(data) {
+      return data.keys().hasAll([
+          'employeeUid', 'employeeId', 'employeeName', 'fileDate', 'clientName',
+          'passportNumber', 'email', 'phoneNumber', 'totalCollectionPaisa',
+          'confirmedPaidPaisa', 'approvedAdjustmentPaisa', 'currency',
+          'paymentStatus', 'documentStatus', 'requiredDocsCount', 'lastPaymentId',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'employeeUid', 'employeeId', 'employeeName', 'fileDate', 'clientName',
+          'passportNumber', 'email', 'phoneNumber', 'totalCollectionPaisa',
+          'confirmedPaidPaisa', 'approvedAdjustmentPaisa', 'currency',
+          'paymentStatus', 'documentStatus', 'requiredDocsCount', 'lastPaymentId',
+          'createdByUid', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.employeeUid)
+        && data.employeeId is string && data.employeeId.size() >= 2 && data.employeeId.size() <= 32 && data.employeeId.matches('^[A-Z0-9_\\-]+$')
+        && data.employeeName is string && data.employeeName.size() >= 2 && data.employeeName.size() <= 120
+        && data.fileDate is string && data.fileDate.size() == 10 && data.fileDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.clientName is string && data.clientName.size() >= 2 && data.clientName.size() <= 120
+        && data.passportNumber is string && data.passportNumber.size() >= 4 && data.passportNumber.size() <= 24 && data.passportNumber.matches('^[A-Z0-9\\-]+$')
+        && data.email is string && data.email.size() <= 200
+        && data.phoneNumber is string && data.phoneNumber.size() >= 7 && data.phoneNumber.size() <= 24 && data.phoneNumber.matches('^[+0-9\\-\\s()]{7,24}$')
+        && data.totalCollectionPaisa is int && data.totalCollectionPaisa >= 0 && data.totalCollectionPaisa <= 100000000000
+        && data.confirmedPaidPaisa is int && data.confirmedPaidPaisa >= 0 && data.confirmedPaidPaisa <= 100000000000
+        && data.approvedAdjustmentPaisa is int && data.approvedAdjustmentPaisa >= -100000000000 && data.approvedAdjustmentPaisa <= 100000000000
+        && data.currency == 'NPR'
+        && data.paymentStatus in ['unpaid', 'partially_paid', 'fully_paid']
+        && data.paymentStatus == expectedPaymentStatus(data.totalCollectionPaisa, data.confirmedPaidPaisa, data.approvedAdjustmentPaisa)
+        && data.documentStatus in ['incomplete', 'complete']
+        && data.requiredDocsCount is int && data.requiredDocsCount >= 0 && data.requiredDocsCount <= 4
+        && ((data.requiredDocsCount == 4 && data.documentStatus == 'complete') || (data.requiredDocsCount < 4 && data.documentStatus == 'incomplete'))
+        && data.lastPaymentId is string && data.lastPaymentId.size() <= 128
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentTransaction(data) {
+      return data.keys().hasAll([
+          'employeeUid', 'amountPaisa', 'currency', 'paymentDate',
+          'referenceCode', 'paymentMethod', 'accountHolderName', 'status', 'remarks',
+          'createdByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'employeeUid', 'amountPaisa', 'currency', 'paymentDate',
+          'referenceCode', 'paymentMethod', 'accountHolderName', 'status', 'remarks',
+          'createdByUid', 'createdAt'
+        ])
+        && isValidId(data.employeeUid)
+        && data.amountPaisa is int && data.amountPaisa > 0 && data.amountPaisa <= 100000000000
+        && data.currency == 'NPR'
+        && data.paymentDate is string && data.paymentDate.size() == 10 && data.paymentDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+        && data.referenceCode is string && data.referenceCode.size() >= 2 && data.referenceCode.size() <= 80
+        && data.paymentMethod in ['cash', 'bank_transfer', 'other']
+        && data.accountHolderName is string && data.accountHolderName.size() <= 120
+        && (data.paymentMethod != 'bank_transfer' || data.accountHolderName.size() >= 2)
+        && data.status in ['confirmed', 'pending', 'rejected']
+        && data.remarks is string && data.remarks.size() <= 300
+        && isValidId(data.createdByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidClientDocument(data) {
+      return data.keys().hasAll([
+          'employeeUid', 'category', 'storagePath', 'displayName',
+          'contentType', 'sizeBytes', 'uploadedByUid', 'uploadedAt',
+          'reviewStatus', 'reviewedByUid', 'reviewedAt', 'reviewNote'
+        ])
+        && data.keys().hasOnly([
+          'employeeUid', 'category', 'storagePath', 'displayName',
+          'contentType', 'sizeBytes', 'uploadedByUid', 'uploadedAt',
+          'reviewStatus', 'reviewedByUid', 'reviewedAt', 'reviewNote'
+        ])
+        && isValidId(data.employeeUid)
+        && data.category in ['passport', 'citizenship_front', 'citizenship_back', 'passport_size', 'other']
+        && data.storagePath is string && data.storagePath.size() >= 10 && data.storagePath.size() <= 300
+        && data.storagePath.matches('^employees/[a-zA-Z0-9_\\-]+/clients/[a-zA-Z0-9_\\-]+/(passport|citizenship_front|citizenship_back|passport_size|other)/[a-zA-Z0-9_.\\-]+$')
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 180
+        && data.contentType in ['image/jpeg', 'image/png', 'image/webp', 'application/pdf']
+        && data.sizeBytes is int && data.sizeBytes > 0 && data.sizeBytes <= 10485760
+        && isValidId(data.uploadedByUid)
+        && data.uploadedAt is timestamp
+        && data.reviewStatus in ['pending', 'verified', 'needs_reupload']
+        && (data.reviewedByUid == null || isValidId(data.reviewedByUid))
+        && (data.reviewedAt == null || data.reviewedAt is timestamp)
+        && (data.reviewNote == null || (data.reviewNote is string && data.reviewNote.size() <= 300));
+    }
+
+    function isValidPaymentAdjustment(data) {
+      return data.keys().hasAll([
+          'employeeUid', 'type', 'direction', 'amountPaisa',
+          'referenceCode', 'reason', 'createdByUid', 'approvedByUid', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'employeeUid', 'type', 'direction', 'amountPaisa',
+          'referenceCode', 'reason', 'createdByUid', 'approvedByUid', 'createdAt'
+        ])
+        && isValidId(data.employeeUid)
+        && data.type in ['refund', 'correction']
+        && data.direction in ['deduct', 'credit']
+        && data.amountPaisa is int && data.amountPaisa > 0 && data.amountPaisa <= 100000000000
+        && data.referenceCode is string && data.referenceCode.size() >= 2 && data.referenceCode.size() <= 80
+        && data.reason is string && data.reason.size() >= 5 && data.reason.size() <= 500
+        && isValidId(data.createdByUid)
+        && isValidId(data.approvedByUid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['actorUid', 'actorRole', 'action', 'targetType', 'targetId', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['actorUid', 'actorRole', 'action', 'targetType', 'targetId', 'summary', 'createdAt'])
+        && isValidId(data.actorUid)
+        && data.actorRole in ['admin', 'employee']
+        && data.action is string && data.action.size() >= 2 && data.action.size() <= 80
+        && data.targetType in ['auth', 'employee', 'client', 'payment', 'adjustment', 'document', 'report']
+        && data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128
+        && data.summary is string && data.summary.size() >= 2 && data.summary.size() <= 300
+        && data.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Admins Registry
+    // -------------------------------------------------------------------------
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isAdmin() || (isVerifiedUser() && request.auth.uid == adminUid));
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(adminUid)
+        && isValidAdminUser(incoming())
+        && incoming().uid == adminUid
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Admin-Provisioned Employee Invites
+    // -------------------------------------------------------------------------
+    match /employeeInvites/{inviteId} {
+      allow get: if isValidId(inviteId) && (
+        isAdmin()
+        || (isVerifiedUser() && existing().email == userEmailLower())
+      );
+      allow list: if isAdmin() || (isVerifiedUser() && existing().email == userEmailLower());
+      allow create: if isAdmin()
+        && isValidId(inviteId)
+        && isValidEmployeeInvite(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(inviteId)
+        && isValidEmployeeInvite(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            existing().email == userEmailLower()
+            && existing().active == true
+            && existing().claimedUid == null
+            && incoming().claimedUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['claimedUid', 'updatedAt'])
+            && existsAfter(/databases/$(database)/documents/employees/$(request.auth.uid))
+          )
+        );
+      allow delete: if isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Authenticated Employees
+    // -------------------------------------------------------------------------
+    match /employees/{employeeUid} {
+      allow get: if isValidId(employeeUid) && (
+        isAdmin()
+        || (isVerifiedUser() && request.auth.uid == employeeUid)
+      );
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser()
+        && isValidId(employeeUid)
+        && isValidEmployee(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            request.auth.uid == employeeUid
+            && incoming().authUid == request.auth.uid
+            && incoming().role == 'employee'
+            && incoming().active == true
+            && exists(/databases/$(database)/documents/employeeInvites/$(incoming().inviteId))
+            && get(/databases/$(database)/documents/employeeInvites/$(incoming().inviteId)).data.email == userEmailLower()
+            && get(/databases/$(database)/documents/employeeInvites/$(incoming().inviteId)).data.active == true
+            && get(/databases/$(database)/documents/employeeInvites/$(incoming().inviteId)).data.claimedUid == null
+            && get(/databases/$(database)/documents/employeeInvites/$(incoming().inviteId)).data.employeeId == incoming().employeeId
+            && get(/databases/$(database)/documents/employeeInvites/$(incoming().inviteId)).data.employeeName == incoming().employeeName
+            && get(/databases/$(database)/documents/employeeInvites/$(incoming().inviteId)).data.email == incoming().email
+            && getAfter(/databases/$(database)/documents/employeeInvites/$(incoming().inviteId)).data.claimedUid == request.auth.uid
+          )
+        );
+      allow update: if isAdmin()
+        && isValidId(employeeUid)
+        && isValidEmployee(incoming())
+        && incoming().authUid == existing().authUid
+        && incoming().inviteId == existing().inviteId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['employeeId', 'employeeName', 'email', 'active', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Client Collection Records
+    // -------------------------------------------------------------------------
+    match /clients/{clientId} {
+      allow get: if isValidId(clientId) && (
+        isAdmin()
+        || (isActiveEmployee() && existing().employeeUid == request.auth.uid)
+      );
+      allow list: if isAdmin() || (isActiveEmployee() && existing().employeeUid == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(clientId)
+        && isValidClientRecord(incoming())
+        && incoming().confirmedPaidPaisa == 0
+        && incoming().approvedAdjustmentPaisa == 0
+        && incoming().paymentStatus == 'unpaid'
+        && incoming().documentStatus == 'incomplete'
+        && incoming().requiredDocsCount == 0
+        && incoming().lastPaymentId == ''
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isActiveEmployee()
+            && incoming().employeeUid == request.auth.uid
+            && incoming().employeeId == get(/databases/$(database)/documents/employees/$(request.auth.uid)).data.employeeId
+            && incoming().employeeName == get(/databases/$(database)/documents/employees/$(request.auth.uid)).data.employeeName
+          )
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(clientId)
+        && isValidClientRecord(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isActiveEmployee()
+            && existing().employeeUid == request.auth.uid
+            && incoming().employeeUid == existing().employeeUid
+            && incoming().employeeId == existing().employeeId
+            && incoming().employeeName == existing().employeeName
+            && (
+              // Action 1: Edit client details
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'fileDate', 'clientName', 'passportNumber', 'email',
+                  'phoneNumber', 'totalCollectionPaisa', 'paymentStatus', 'updatedAt'
+                ])
+                && incoming().totalCollectionPaisa >= (existing().confirmedPaidPaisa - existing().approvedAdjustmentPaisa)
+              )
+              ||
+              // Action 2: Atomic payment aggregate sync when creating a new confirmed payment
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'confirmedPaidPaisa', 'paymentStatus', 'lastPaymentId', 'updatedAt'
+                ])
+                && isValidId(incoming().lastPaymentId)
+                && !exists(/databases/$(database)/documents/clients/$(clientId)/payments/$(incoming().lastPaymentId))
+                && existsAfter(/databases/$(database)/documents/clients/$(clientId)/payments/$(incoming().lastPaymentId))
+                && getAfter(/databases/$(database)/documents/clients/$(clientId)/payments/$(incoming().lastPaymentId)).data.status == 'confirmed'
+                && incoming().confirmedPaidPaisa == existing().confirmedPaidPaisa + getAfter(/databases/$(database)/documents/clients/$(clientId)/payments/$(incoming().lastPaymentId)).data.amountPaisa
+                && (incoming().confirmedPaidPaisa - existing().approvedAdjustmentPaisa) <= existing().totalCollectionPaisa
+              )
+              ||
+              // Action 3: Sync document completeness summary
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'documentStatus', 'requiredDocsCount', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(clientId);
+
+      // -----------------------------------------------------------------------
+      // Payments Subcollection (Append-Only for Employees)
+      // -----------------------------------------------------------------------
+      match /payments/{paymentId} {
+        allow get: if isValidId(clientId) && isValidId(paymentId) && (
+          isAdmin()
+          || (
+            isActiveEmployee()
+            && get(/databases/$(database)/documents/clients/$(clientId)).data.employeeUid == request.auth.uid
+          )
+        );
+        allow list: if isValidId(clientId) && (
+          isAdmin()
+          || (
+            isActiveEmployee()
+            && existing().employeeUid == request.auth.uid
+            && get(/databases/$(database)/documents/clients/$(clientId)).data.employeeUid == request.auth.uid
+          )
+        );
+        allow create: if isVerifiedUser()
+          && isValidId(clientId)
+          && isValidId(paymentId)
+          && isValidPaymentTransaction(incoming())
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/clients/$(clientId))
+          && incoming().employeeUid == get(/databases/$(database)/documents/clients/$(clientId)).data.employeeUid
+          && getAfter(/databases/$(database)/documents/clients/$(clientId)).data.lastPaymentId == paymentId
+          && (
+            isAdmin()
+            || (
+              isActiveEmployee()
+              && incoming().employeeUid == request.auth.uid
+              && incoming().status == 'confirmed'
+            )
+          );
+        allow update: if isAdmin()
+          && isValidId(clientId)
+          && isValidId(paymentId)
+          && isValidPaymentTransaction(incoming())
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt;
+        allow delete: if isAdmin() && isValidId(clientId) && isValidId(paymentId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Documents Subcollection (Private Storage Metadata)
+      // -----------------------------------------------------------------------
+      match /documents/{documentId} {
+        allow get: if isValidId(clientId) && isValidId(documentId) && (
+          isAdmin()
+          || (
+            isActiveEmployee()
+            && existing().employeeUid == request.auth.uid
+            && get(/databases/$(database)/documents/clients/$(clientId)).data.employeeUid == request.auth.uid
+          )
+        );
+        allow list: if isValidId(clientId) && (
+          isAdmin()
+          || (
+            isActiveEmployee()
+            && existing().employeeUid == request.auth.uid
+            && get(/databases/$(database)/documents/clients/$(clientId)).data.employeeUid == request.auth.uid
+          )
+        );
+        allow create: if isVerifiedUser()
+          && isValidId(clientId)
+          && isValidId(documentId)
+          && isValidClientDocument(incoming())
+          && incoming().uploadedByUid == request.auth.uid
+          && incoming().uploadedAt == request.time
+          && incoming().reviewStatus == 'pending'
+          && incoming().reviewedByUid == null
+          && incoming().reviewedAt == null
+          && incoming().reviewNote == null
+          && exists(/databases/$(database)/documents/clients/$(clientId))
+          && incoming().employeeUid == get(/databases/$(database)/documents/clients/$(clientId)).data.employeeUid
+          && (
+            isAdmin()
+            || (isActiveEmployee() && incoming().employeeUid == request.auth.uid)
+          );
+        allow update: if isVerifiedUser()
+          && isValidId(clientId)
+          && isValidId(documentId)
+          && isValidClientDocument(incoming())
+          && incoming().employeeUid == existing().employeeUid
+          && incoming().category == existing().category
+          && (
+            // Action 1: Admin document review
+            (
+              isAdmin()
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'reviewStatus', 'reviewedByUid', 'reviewedAt', 'reviewNote'
+              ])
+              && incoming().reviewedByUid == request.auth.uid
+              && incoming().reviewedAt == request.time
+            )
+            ||
+            // Action 2: Owner replaces uploaded file (resets reviewStatus to pending)
+            (
+              (isAdmin() || (isActiveEmployee() && existing().employeeUid == request.auth.uid))
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'storagePath', 'displayName', 'contentType', 'sizeBytes',
+                'uploadedByUid', 'uploadedAt', 'reviewStatus',
+                'reviewedByUid', 'reviewedAt', 'reviewNote'
+              ])
+              && incoming().uploadedByUid == request.auth.uid
+              && incoming().uploadedAt == request.time
+              && incoming().reviewStatus == 'pending'
+              && incoming().reviewedByUid == null
+              && incoming().reviewedAt == null
+              && incoming().reviewNote == null
+            )
+          );
+        allow delete: if isAdmin() && isValidId(clientId) && isValidId(documentId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Adjustments / Refunds Subcollection (Admin Authorized Only)
+      // -----------------------------------------------------------------------
+      match /adjustments/{adjustmentId} {
+        allow get: if isValidId(clientId) && isValidId(adjustmentId) && (
+          isAdmin()
+          || (
+            isActiveEmployee()
+            && existing().employeeUid == request.auth.uid
+            && get(/databases/$(database)/documents/clients/$(clientId)).data.employeeUid == request.auth.uid
+          )
+        );
+        allow list: if isValidId(clientId) && (
+          isAdmin()
+          || (
+            isActiveEmployee()
+            && existing().employeeUid == request.auth.uid
+            && get(/databases/$(database)/documents/clients/$(clientId)).data.employeeUid == request.auth.uid
+          )
+        );
+        allow create: if isAdmin()
+          && isValidId(clientId)
+          && isValidId(adjustmentId)
+          && isValidPaymentAdjustment(incoming())
+          && incoming().createdByUid == request.auth.uid
+          && incoming().approvedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/clients/$(clientId))
+          && incoming().employeeUid == get(/databases/$(database)/documents/clients/$(clientId)).data.employeeUid;
+        allow update, delete: if false;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Append-Only Audit Logs
+    // -------------------------------------------------------------------------
+    match /auditLogs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && (isAdmin() || isActiveEmployee())
+        && incoming().actorUid == request.auth.uid
+        && ((incoming().actorRole == 'admin' && isAdmin()) || (incoming().actorRole == 'employee' && isActiveEmployee()))
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

@@ -1,0 +1,53 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return signedIn() && request.auth.token.role == 'admin';
+    }
+
+    function isActiveEmployee(employeeUid) {
+      return signedIn()
+        && request.auth.uid == employeeUid
+        && firestore.exists(/databases/(default)/documents/employees/$(employeeUid))
+        && firestore.get(/databases/(default)/documents/employees/$(employeeUid)).data.active == true
+        && firestore.get(/databases/(default)/documents/employees/$(employeeUid)).data.authUid == employeeUid;
+    }
+
+    function ownsClient(employeeUid, clientId) {
+      return firestore.exists(/databases/(default)/documents/clients/$(clientId))
+        && firestore.get(/databases/(default)/documents/clients/$(clientId)).data.employeeUid == employeeUid;
+    }
+
+    function allowedUpload() {
+      return request.resource != null
+        && request.resource.size <= 10 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)|application/pdf');
+    }
+
+    match /employees/{employeeUid}/clients/{clientId}/{category}/{objectName} {
+      allow read: if isAdmin() || (
+        isActiveEmployee(employeeUid) && ownsClient(employeeUid, clientId)
+      );
+
+      allow create, update: if isAdmin() || (
+        isActiveEmployee(employeeUid)
+        && ownsClient(employeeUid, clientId)
+        && allowedUpload()
+        && category.matches('(passport|citizenship_front|citizenship_back|passport_size|other)')
+      );
+
+      // Employees cannot permanently delete evidence. Admin-controlled retention only.
+      allow delete: if isAdmin();
+    }
+
+    // Default deny for every other object path.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

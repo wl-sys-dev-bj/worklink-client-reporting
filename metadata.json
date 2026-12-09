@@ -1,0 +1,6 @@
+{
+  "name": "WORK LINK INTERNATIONAL — Employee Collection Portal",
+  "description": "Employee-wise client collection, payment tracking, and private document management portal for WORK LINK INTERNATIONAL PVT. LTD.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
