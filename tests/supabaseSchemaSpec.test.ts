@@ -35,8 +35,8 @@ describe('Supabase Schema, RLS & Storage Invariant Verification', () => {
     expect(schemaSql).toContain('if v_next_net > v_client.total_collection_paisa then');
   });
 
-  it('creates a private 200 MB client-documents bucket with strict MIME allowlist and RLS policies', () => {
-    expect(schemaSql).toContain("'client-documents'");
+  it('creates a private 200 MB wli-file-collection bucket with strict MIME allowlist and RLS policies', () => {
+    expect(schemaSql).toContain("'wli-file-collection'");
     expect(schemaSql).toContain('false');
     expect(schemaSql).toContain('209715200');
     expect(schemaSql).toContain("array['image/jpeg', 'image/png', 'image/webp', 'application/pdf']");

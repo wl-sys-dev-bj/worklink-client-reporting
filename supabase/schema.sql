@@ -726,8 +726,8 @@ create policy "audit_logs_insert_staff" on public.audit_logs
 -- ----------------------------------------------------------------------------
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values (
-  'client-documents',
-  'client-documents',
+  'wli-file-collection',
+  'wli-file-collection',
   false,
   209715200,
   array['image/jpeg', 'image/png', 'image/webp', 'application/pdf']
@@ -740,7 +740,7 @@ set public = false,
 drop policy if exists "client_docs_storage_select" on storage.objects;
 create policy "client_docs_storage_select" on storage.objects
   for select using (
-    bucket_id = 'client-documents'
+    bucket_id = 'wli-file-collection'
     and (
       public.is_admin()
       or (
@@ -754,7 +754,7 @@ create policy "client_docs_storage_select" on storage.objects
 drop policy if exists "client_docs_storage_insert" on storage.objects;
 create policy "client_docs_storage_insert" on storage.objects
   for insert with check (
-    bucket_id = 'client-documents'
+    bucket_id = 'wli-file-collection'
     and (
       public.is_admin()
       or (
@@ -768,7 +768,7 @@ create policy "client_docs_storage_insert" on storage.objects
 drop policy if exists "client_docs_storage_update" on storage.objects;
 create policy "client_docs_storage_update" on storage.objects
   for update using (
-    bucket_id = 'client-documents'
+    bucket_id = 'wli-file-collection'
     and (
       public.is_admin()
       or (
@@ -782,7 +782,7 @@ create policy "client_docs_storage_update" on storage.objects
 drop policy if exists "client_docs_storage_delete" on storage.objects;
 create policy "client_docs_storage_delete" on storage.objects
   for delete using (
-    bucket_id = 'client-documents'
+    bucket_id = 'wli-file-collection'
     and (
       public.is_admin()
       or (

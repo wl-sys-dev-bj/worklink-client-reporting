@@ -25,8 +25,11 @@ export async function detectDocumentBackendMode(): Promise<DocumentBackendMode> 
     const resp = await fetch('/api/health', { cache: 'no-store' });
     const ct = resp.headers.get('content-type') || '';
     if (resp.ok && ct.includes('application/json')) {
-      const data = (await resp.json().catch(() => null)) as { ok?: boolean } | null;
-      if (data?.ok) {
+      const data = (await resp.json().catch(() => null)) as {
+        ok?: boolean;
+        storageMode?: string;
+      } | null;
+      if (data?.ok && data?.storageMode === 'private-server') {
         cachedBackendMode = 'server';
         return 'server';
       }
@@ -254,11 +257,9 @@ function uploadDirectXhr(params: {
         }
       } catch {
         if (xhr.status === 404) {
-          reject(
-            new Error(
-              'Document upload API (/api/documents/upload) returned 404. Static hosting uses Supabase Storage.',
-            ),
-          );
+          const err = new Error('API_UPLOAD_404') as Error & { statusCode?: number };
+          err.statusCode = 404;
+          reject(err);
           return;
         }
         reject(new Error(`Server returned an unexpected response (${xhr.status}).`));
@@ -345,6 +346,11 @@ async function uploadChunked(params: {
     uploadId?: string;
     chunkSizeBytes?: number;
   };
+  if (initResp.status === 404) {
+    const err = new Error('API_UPLOAD_404') as Error & { statusCode?: number };
+    err.statusCode = 404;
+    throw err;
+  }
   if (!initResp.ok || !initBody.uploadId) {
     throw new Error(initBody.error || `Unable to start file upload (${initResp.status}).`);
   }
@@ -466,23 +472,37 @@ export async function uploadPrivateDocumentFile(params: {
     });
   }
 
-  if (prepared.file.size <= CHUNK_THRESHOLD_BYTES) {
-    return uploadDirectXhr({
+  try {
+    if (prepared.file.size <= CHUNK_THRESHOLD_BYTES) {
+      return await uploadDirectXhr({
+        clientId: params.clientId,
+        category: params.category,
+        file: prepared.file,
+        token: params.token,
+        onProgress: params.onProgress,
+      });
+    }
+
+    return await uploadChunked({
       clientId: params.clientId,
       category: params.category,
-      file: prepared.file,
+      prepared,
       token: params.token,
       onProgress: params.onProgress,
     });
+  } catch (err) {
+    if ((err as { statusCode?: number })?.statusCode === 404) {
+      cachedBackendMode = 'supabase-storage';
+      return uploadToSupabaseStorage({
+        clientId: params.clientId,
+        clientEmployeeUid: params.clientEmployeeUid,
+        category: params.category,
+        prepared,
+        onProgress: params.onProgress,
+      });
+    }
+    throw err;
   }
-
-  return uploadChunked({
-    clientId: params.clientId,
-    category: params.category,
-    prepared,
-    token: params.token,
-    onProgress: params.onProgress,
-  });
 }
 
 /**
