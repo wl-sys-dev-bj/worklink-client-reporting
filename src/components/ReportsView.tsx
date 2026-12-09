@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Download, Eye, EyeOff, FileDown, FileSpreadsheet, FileText, Search } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { auth } from '../lib/firebase';
+import { getAccessToken } from '../lib/supabase';
 import {
   calculateClientBalances,
   formatPaisaToNpr,
@@ -19,7 +19,7 @@ import {
   type ClientRecord,
   type EmployeeInviteRecord,
   type PaymentRecord,
-} from '../lib/firestoreApi';
+} from '../lib/supabaseApi';
 import {
   buildBatchClientsBundlePdfBytes,
   buildClientBundlePdfBytes,
@@ -335,7 +335,7 @@ export function ReportsView({
   };
 
   const handleExportSingleClientDocsPdf = async (c: ClientRecord) => {
-    const token = await auth.currentUser?.getIdToken();
+    const token = await getAccessToken();
     if (!token) {
       onToast('error', 'Authentication expired. Please sign in again.');
       return;
@@ -386,7 +386,7 @@ export function ReportsView({
       return;
     }
 
-    const token = await auth.currentUser?.getIdToken();
+    const token = await getAccessToken();
     if (!token) {
       onToast('error', 'Authentication expired. Please sign in again.');
       return;

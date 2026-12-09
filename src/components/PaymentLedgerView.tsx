@@ -5,7 +5,7 @@ import {
   fetchClientPayments,
   type ClientRecord,
   type PaymentRecord,
-} from '../lib/firestoreApi';
+} from '../lib/supabaseApi';
 
 interface EnrichedPayment extends PaymentRecord {
   clientName: string;

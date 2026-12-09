@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { getDocumentSlotLabel, sortDocumentsForBundle } from '../src/lib/pdfBundleExport';
-import type { ClientDocumentRecord } from '../src/lib/firestoreApi';
+import type { ClientDocumentRecord } from '../src/lib/supabaseApi';
 
 function makeDoc(id: string, category: ClientDocumentRecord['category'], displayName: string): ClientDocumentRecord {
   return {

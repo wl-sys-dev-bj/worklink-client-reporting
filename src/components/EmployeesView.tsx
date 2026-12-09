@@ -12,7 +12,7 @@ import {
   updateEmployeeProfileAndStatus,
   type ClientRecord,
   type EmployeeInviteRecord,
-} from '../lib/firestoreApi';
+} from '../lib/supabaseApi';
 import { ConfirmModal } from './ConfirmModal';
 
 export function EmployeesView({

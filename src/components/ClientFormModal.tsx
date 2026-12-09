@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { FileCheck, Paperclip, Trash2, Upload, X } from 'lucide-react';
-import { auth } from '../lib/firebase';
+import { getAccessToken, supabase } from '../lib/supabase';
 import {
   calculateClientBalances,
   DOCUMENT_SLOTS,
@@ -17,7 +17,11 @@ import {
   type PaymentMethod,
   type UserRole,
 } from '../lib/domain';
-import { prepareFileForUpload, uploadPrivateDocumentFile } from '../lib/uploadClient';
+import {
+  cleanupReplacedDocumentFile,
+  prepareFileForUpload,
+  uploadPrivateDocumentFile,
+} from '../lib/uploadClient';
 import {
   addClientPayment,
   createClientRecord,
@@ -29,7 +33,7 @@ import {
   type ClientRecord,
   type EmployeeInviteRecord,
   type EmployeeRecord,
-} from '../lib/firestoreApi';
+} from '../lib/supabaseApi';
 
 export function ClientFormModal({
   open,
@@ -263,7 +267,7 @@ export function ClientFormModal({
       uploadQueue.push({ category: 'other', file: f });
     }
 
-    const token = uploadQueue.length > 0 ? await auth.currentUser?.getIdToken() : undefined;
+    const token = uploadQueue.length > 0 ? await getAccessToken() : undefined;
     if (uploadQueue.length > 0 && !token) {
       setError('Authentication session expired. Please sign in again before uploading files.');
       return;
@@ -331,6 +335,8 @@ export function ClientFormModal({
       // Upload staged documents sequentially with accurate cumulative document counts
       if (uploadQueue.length > 0 && token) {
         const currentClient = await fetchClientById(targetClientId);
+        const { data: userData } = await supabase.auth.getUser();
+        const actorUserId = userData.user?.id;
         let cumulativeDocs = editingClient ? [...existingDocs] : [];
 
         for (let i = 0; i < uploadQueue.length; i++) {
@@ -341,6 +347,7 @@ export function ClientFormModal({
 
           const uploadedMeta = await uploadPrivateDocumentFile({
             clientId: targetClientId,
+            clientEmployeeUid: currentClient?.employeeUid || ownerUid,
             category: item.category,
             rawFile: item.file,
             token,
@@ -375,17 +382,11 @@ export function ClientFormModal({
             });
 
             if (savedDoc.replacedOldPath) {
-              await fetch('/api/documents/cleanup-replaced', {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  Authorization: `Bearer ${token}`,
-                },
-                body: JSON.stringify({
-                  clientId: targetClientId,
-                  oldStoragePath: savedDoc.replacedOldPath,
-                }),
-              }).catch(() => undefined);
+              await cleanupReplacedDocumentFile({
+                clientId: targetClientId,
+                oldStoragePath: savedDoc.replacedOldPath,
+                token,
+              });
             }
 
             // Update local cumulative list for subsequent slots
@@ -402,7 +403,7 @@ export function ClientFormModal({
                 displayName: uploadedMeta.displayName,
                 contentType: uploadedMeta.contentType,
                 sizeBytes: uploadedMeta.sizeBytes,
-                uploadedByUid: auth.currentUser?.uid || latestClient.employeeUid,
+                uploadedByUid: actorUserId || latestClient.employeeUid,
                 uploadedAt: null,
                 reviewStatus: 'pending',
                 reviewedByUid: null,

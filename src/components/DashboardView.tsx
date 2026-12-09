@@ -17,7 +17,7 @@ import type {
   AuditLogRecord,
   ClientRecord,
   EmployeeInviteRecord,
-} from '../lib/firestoreApi';
+} from '../lib/supabaseApi';
 
 export function DashboardView({
   role,

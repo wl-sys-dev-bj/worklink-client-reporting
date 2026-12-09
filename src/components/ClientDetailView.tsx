@@ -16,7 +16,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { auth } from '../lib/firebase';
+import { getAccessToken } from '../lib/supabase';
 import {
   calculateClientBalances,
   DOCUMENT_SLOTS,
@@ -32,7 +32,11 @@ import {
   type PaymentMethod,
   type UserRole,
 } from '../lib/domain';
-import { uploadPrivateDocumentFile } from '../lib/uploadClient';
+import {
+  cleanupReplacedDocumentFile,
+  downloadPrivateDocumentBlob,
+  uploadPrivateDocumentFile,
+} from '../lib/uploadClient';
 import {
   addAdminAdjustment,
   addClientPayment,
@@ -47,7 +51,7 @@ import {
   type ClientDocumentRecord,
   type ClientRecord,
   type PaymentRecord,
-} from '../lib/firestoreApi';
+} from '../lib/supabaseApi';
 import {
   buildClientBundlePdfBytes,
   sortDocumentsForBundle,
@@ -271,7 +275,7 @@ export function ClientDetailView({
   const handleFileUpload = async (category: DocumentCategory, file: File | null) => {
     if (!file || !client) return;
 
-    const token = await auth.currentUser?.getIdToken();
+    const token = await getAccessToken();
     if (!token) {
       onToast('error', 'Authentication expired. Please sign in again.');
       return;
@@ -283,6 +287,7 @@ export function ClientDetailView({
     try {
       const uploadRes = await uploadPrivateDocumentFile({
         clientId: client.id,
+        clientEmployeeUid: client.employeeUid,
         category,
         rawFile: file,
         token,
@@ -301,17 +306,11 @@ export function ClientDetailView({
       });
 
       if (saved.replacedOldPath) {
-        await fetch('/api/documents/cleanup-replaced', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            clientId: client.id,
-            oldStoragePath: saved.replacedOldPath,
-          }),
-        }).catch(() => undefined);
+        await cleanupReplacedDocumentFile({
+          clientId: client.id,
+          oldStoragePath: saved.replacedOldPath,
+          token,
+        });
       }
 
       setUploadProgress(100);
@@ -330,30 +329,21 @@ export function ClientDetailView({
     docRec: ClientDocumentRecord,
     mode: 'preview' | 'download',
   ) => {
-    const token = await auth.currentUser?.getIdToken();
+    const token = await getAccessToken();
     if (!token) {
       onToast('error', 'Sign in required.');
       return;
     }
     setLoadingDocId(docRec.id);
     try {
-      const resp = await fetch(
-        `/api/documents/download?clientId=${encodeURIComponent(
-          docRec.clientId,
-        )}&documentId=${encodeURIComponent(docRec.id)}&disposition=${
-          mode === 'download' ? 'attachment' : 'inline'
-        }`,
-        {
-          headers: { Authorization: `Bearer ${token}` },
-        },
-      );
-
-      if (!resp.ok) {
-        const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errBody.error || 'Unable to access document.');
-      }
-
-      const blob = await resp.blob();
+      const blob = await downloadPrivateDocumentBlob({
+        clientId: docRec.clientId,
+        documentId: docRec.id,
+        storagePath: docRec.storagePath,
+        displayName: docRec.displayName,
+        disposition: mode === 'download' ? 'attachment' : 'inline',
+        token,
+      });
       const blobUrl = URL.createObjectURL(blob);
 
       if (mode === 'download') {
@@ -425,7 +415,7 @@ export function ClientDetailView({
       return;
     }
 
-    const token = await auth.currentUser?.getIdToken();
+    const token = await getAccessToken();
     if (!token) {
       onToast('error', 'Authentication expired. Please sign in again.');
       return;

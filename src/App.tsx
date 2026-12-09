@@ -34,7 +34,7 @@ import {
   type AuditLogRecord,
   type ClientRecord,
   type EmployeeInviteRecord,
-} from './lib/firestoreApi';
+} from './lib/supabaseApi';
 
 type NavKey =
   | 'dashboard'
@@ -76,7 +76,7 @@ function PortalShell() {
     if (!authReady || accessStatus !== 'authorized' || !user || !role) return;
     setDataLoading(true);
     try {
-      const clientList = await fetchClients(role, user.uid);
+      const clientList = await fetchClients(role, user.id);
       setClients(clientList);
 
       if (role === 'admin') {

@@ -1,26 +1,13 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import {
-  onAuthStateChanged,
-  sendPasswordResetEmail,
-  signInWithEmailAndPassword,
-  signInWithPopup,
-  signOut,
-  type User,
-} from 'firebase/auth';
-import {
-  collection,
-  doc,
-  getDoc,
-  getDocs,
-  limit,
-  query,
-  serverTimestamp,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
-import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../lib/firebase';
+import type { User } from '@supabase/supabase-js';
+import { supabase } from '../lib/supabase';
 import { BOOTSTRAP_ADMIN_EMAIL, type UserRole } from '../lib/domain';
-import { writeAuditLog, type EmployeeRecord } from '../lib/firestoreApi';
+import {
+  mapEmployeeRow,
+  writeAuditLog,
+  type EmployeeRecord,
+  type EmployeeRow,
+} from '../lib/supabaseApi';
 
 export type AccessStatus =
   | 'loading'
@@ -54,9 +41,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [authError, setAuthError] = useState<string | null>(null);
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
-      setUser(firebaseUser);
-      if (!firebaseUser) {
+    let active = true;
+
+    async function resolveSessionUser(authUser: User | null) {
+      if (!active) return;
+
+      // Close OAuth popup automatically once Supabase has persisted the session
+      if (
+        authUser &&
+        typeof window !== 'undefined' &&
+        window.opener &&
+        window.opener !== window &&
+        (window.location.hash.includes('access_token=') ||
+          window.location.search.includes('code='))
+      ) {
+        setTimeout(() => {
+          try {
+            window.close();
+          } catch {
+            // Ignore browser close restrictions
+          }
+        }, 250);
+      }
+
+      setUser(authUser);
+      if (!authUser) {
         setRole(null);
         setEmployeeProfile(null);
         setAccessStatus('unauthenticated');
@@ -66,23 +75,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       setAccessStatus('loading');
       try {
-        const rawEmail = firebaseUser.email || firebaseUser.providerData?.[0]?.email || '';
+        const rawEmail = authUser.email || '';
         const emailLower = rawEmail.trim().toLowerCase();
-        const isVerified = firebaseUser.emailVerified;
+        const isVerified = Boolean(authUser.email_confirmed_at || authUser.confirmed_at);
 
-        // 1. Check Admin access (bootstrapped company admin or explicit /admins/{uid} doc)
+        // 1. Check Admin access (bootstrapped company admin or explicit public.admins row)
         let isAdminUser = isVerified && emailLower === BOOTSTRAP_ADMIN_EMAIL;
         if (!isAdminUser && isVerified) {
           try {
-            const adminSnap = await getDoc(doc(db, 'admins', firebaseUser.uid));
-            if (adminSnap.exists()) {
+            const { data: adminRow } = await supabase
+              .from('admins')
+              .select('uid')
+              .eq('uid', authUser.id)
+              .maybeSingle();
+            if (adminRow?.uid) {
               isAdminUser = true;
             }
           } catch {
-            // Non-admin or unverified read is expected to fail silently
+            // Non-admin read is expected to fail silently
           }
         }
 
+        if (!active) return;
         if (isAdminUser) {
           setRole('admin');
           setEmployeeProfile(null);
@@ -100,17 +114,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
 
         // 2. Check existing employee profile
-        const empPath = `employees/${firebaseUser.uid}`;
-        let empSnap;
-        try {
-          empSnap = await getDoc(doc(db, 'employees', firebaseUser.uid));
-        } catch (err) {
-          handleFirestoreError(err, OperationType.GET, empPath);
-        }
+        const { data: empData, error: empErr } = await supabase
+          .from('employees')
+          .select('*')
+          .eq('uid', authUser.id)
+          .maybeSingle();
 
-        if (empSnap.exists()) {
-          const empData = empSnap.data() as Omit<EmployeeRecord, 'uid'>;
-          if (!empData.active) {
+        if (!active) return;
+        if (!empErr && empData) {
+          const mapped = mapEmployeeRow(empData as EmployeeRow);
+          if (!mapped.active) {
             setRole(null);
             setEmployeeProfile(null);
             setAccessStatus('deactivated');
@@ -118,26 +131,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             return;
           }
           setRole('employee');
-          setEmployeeProfile({ uid: empSnap.id, ...empData });
+          setEmployeeProfile(mapped);
           setAccessStatus('authorized');
           setAuthReady(true);
           return;
         }
 
-        // 3. Check if admin pre-provisioned an invite for this verified email
-        const inviteQ = query(
-          collection(db, 'employeeInvites'),
-          where('email', '==', emailLower),
-          limit(1),
-        );
-        let inviteSnap;
-        try {
-          inviteSnap = await getDocs(inviteQ);
-        } catch (err) {
-          handleFirestoreError(err, OperationType.LIST, 'employeeInvites');
-        }
+        // 3. Claim admin-provisioned employee invite atomically via PostgreSQL RPC
+        const { data: claimedEmp, error: claimErr } = await supabase.rpc('claim_employee_invite');
+        if (!active) return;
 
-        if (inviteSnap.empty) {
+        if (claimErr) {
+          const msg = (claimErr.message || '').toUpperCase();
+          if (msg.includes('INVITE_DEACTIVATED')) {
+            setRole(null);
+            setEmployeeProfile(null);
+            setAccessStatus('deactivated');
+            setAuthReady(true);
+            return;
+          }
           setRole(null);
           setEmployeeProfile(null);
           setAccessStatus('unauthorized');
@@ -145,127 +157,176 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           return;
         }
 
-        const inviteDoc = inviteSnap.docs[0];
-        const inviteData = inviteDoc.data() as {
-          employeeId: string;
-          employeeName: string;
-          email: string;
-          active: boolean;
-          claimedUid: string | null;
-        };
-
-        if (!inviteData.active) {
-          setRole(null);
-          setEmployeeProfile(null);
-          setAccessStatus('deactivated');
-          setAuthReady(true);
-          return;
-        }
-
-        if (inviteData.claimedUid && inviteData.claimedUid !== firebaseUser.uid) {
-          setRole(null);
-          setEmployeeProfile(null);
-          setAccessStatus('unauthorized');
-          setAuthReady(true);
-          return;
-        }
-
-        // Atomically bind authenticated UID to admin-provisioned employee identity
-        const batch = writeBatch(db);
-        batch.set(doc(db, 'employees', firebaseUser.uid), {
-          employeeId: inviteData.employeeId,
-          employeeName: inviteData.employeeName,
-          email: inviteData.email,
-          authUid: firebaseUser.uid,
-          inviteId: inviteDoc.id,
-          role: 'employee',
-          active: true,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        batch.update(doc(db, 'employeeInvites', inviteDoc.id), {
-          claimedUid: firebaseUser.uid,
-          updatedAt: serverTimestamp(),
-        });
-        await batch.commit();
-
-        const createdEmp = await getDoc(doc(db, 'employees', firebaseUser.uid));
-        if (createdEmp.exists()) {
+        if (claimedEmp) {
+          const mapped = mapEmployeeRow(claimedEmp as EmployeeRow);
+          if (!mapped.active) {
+            setRole(null);
+            setEmployeeProfile(null);
+            setAccessStatus('deactivated');
+            setAuthReady(true);
+            return;
+          }
           setRole('employee');
-          setEmployeeProfile({
-            uid: createdEmp.id,
-            ...(createdEmp.data() as Omit<EmployeeRecord, 'uid'>),
-          });
+          setEmployeeProfile(mapped);
           setAccessStatus('authorized');
-          await writeAuditLog({
-            actorRole: 'employee',
-            action: 'EMPLOYEE_ACCOUNT_LINKED',
-            targetType: 'auth',
-            targetId: firebaseUser.uid,
-            summary: `Linked provisioned employee ${inviteData.employeeId} on first sign-in`,
-          }).catch(() => undefined);
-        } else {
-          setAccessStatus('unauthorized');
+          setAuthReady(true);
+          return;
         }
+
+        setRole(null);
+        setEmployeeProfile(null);
+        setAccessStatus('unauthorized');
         setAuthReady(true);
       } catch (err) {
-        console.error('Auth resolution failed:', err);
+        console.error('Supabase auth resolution failed:', err);
+        if (!active) return;
         setRole(null);
         setEmployeeProfile(null);
         setAccessStatus('unauthorized');
         setAuthReady(true);
       }
+    }
+
+    supabase.auth.getSession().then(({ data }) => {
+      void resolveSessionUser(data.session?.user ?? null);
     });
 
-    return () => unsubscribe();
+    const { data: subscription } = supabase.auth.onAuthStateChange((_event, session) => {
+      void resolveSessionUser(session?.user ?? null);
+    });
+
+    return () => {
+      active = false;
+      subscription.subscription.unsubscribe();
+    };
   }, []);
 
   const signInWithGoogle = async () => {
     setAuthError(null);
     try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      if (cred.user?.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL) {
-        await writeAuditLog({
-          actorRole: 'admin',
-          action: 'ADMIN_SIGN_IN',
-          targetType: 'auth',
-          targetId: cred.user.uid,
-          summary: 'Administrator signed in',
-        }).catch(() => undefined);
+      const inIframe = typeof window !== 'undefined' && window.self !== window.top;
+      const redirectTo = window.location.origin;
+
+      const { data, error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo,
+          skipBrowserRedirect: true,
+          queryParams: {
+            prompt: 'select_account',
+          },
+        },
+      });
+
+      if (error || !data?.url) {
+        const msg = error?.message || '';
+        if (msg.toLowerCase().includes('provider') || msg.toLowerCase().includes('not enabled')) {
+          setAuthError(
+            'Google sign-in provider is not enabled in Supabase yet. Enable Google under Supabase Dashboard → Authentication → Providers.',
+          );
+        } else {
+          setAuthError(msg || 'Unable to start Google sign-in. Please try again.');
+        }
+        return;
       }
-    } catch (err) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/popup-blocked') {
+
+      if (!inIframe) {
+        window.location.assign(data.url);
+        return;
+      }
+
+      // Inside an iframe (such as AI Studio preview): open Google OAuth in a popup
+      const width = 520;
+      const height = 640;
+      const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
+      const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
+      const popup = window.open(
+        data.url,
+        'worklink-supabase-google-auth',
+        `width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=yes`,
+      );
+
+      if (!popup) {
         setAuthError(
           'Your browser blocked the Google sign-in popup. Please allow popups for this site and try again.',
         );
-      } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setAuthError('Google sign-in popup was closed before completing. Please try again.');
-      } else if (code === 'auth/unauthorized-domain') {
-        setAuthError(
-          `This domain (${window.location.hostname}) is not authorized in Firebase Authentication. Add it under Authentication → Settings → Authorized domains in Firebase Console.`,
-        );
-      } else if (code === 'auth/operation-not-allowed') {
-        setAuthError(
-          'Google Sign-In is disabled in Firebase Authentication. Enable Google under Authentication → Sign-in method.',
-        );
-      } else {
-        setAuthError(
-          `Google sign-in could not be completed${code ? ` (${code})` : ''}. Please try again.`,
-        );
+        return;
       }
+
+      await new Promise<void>((resolve) => {
+        let finished = false;
+        const cleanup = () => {
+          window.removeEventListener('storage', onStorage);
+          clearInterval(timer);
+        };
+        const finish = () => {
+          if (finished) return;
+          finished = true;
+          cleanup();
+          resolve();
+        };
+
+        const checkSession = async () => {
+          const { data: sessionData } = await supabase.auth.getSession();
+          if (sessionData.session?.user) {
+            try {
+              if (!popup.closed) popup.close();
+            } catch {
+              // Ignore
+            }
+            finish();
+            return true;
+          }
+          return false;
+        };
+
+        const onStorage = () => {
+          void checkSession();
+        };
+        window.addEventListener('storage', onStorage);
+
+        const timer = setInterval(() => {
+          void (async () => {
+            const signedIn = await checkSession();
+            if (!signedIn && popup.closed) {
+              setTimeout(() => {
+                void checkSession().then((ok) => {
+                  if (!ok) {
+                    setAuthError('Sign-in was cancelled or could not be completed. Please try again.');
+                  }
+                  finish();
+                });
+              }, 350);
+            }
+          })();
+        }, 500);
+      });
+    } catch {
+      setAuthError('Google sign-in could not be completed. Please try again.');
     }
   };
 
   const signInWithEmail = async (email: string, password: string) => {
     setAuthError(null);
-    try {
-      await signInWithEmailAndPassword(auth, email.trim(), password);
-    } catch {
-      // Generic message that never reveals whether an account exists
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: email.trim(),
+      password,
+    });
+    if (error || !data.user) {
       setAuthError(
         'Invalid credentials or sign-in method not enabled. Please verify your details or contact your administrator.',
       );
+      return;
+    }
+
+    if (data.user.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL) {
+      await writeAuditLog({
+        actorRole: 'admin',
+        action: 'ADMIN_SIGN_IN',
+        targetType: 'auth',
+        targetId: data.user.id,
+        summary: 'Administrator signed in',
+      }).catch(() => undefined);
     }
   };
 
@@ -277,23 +338,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     try {
-      await sendPasswordResetEmail(auth, trimmed);
+      await supabase.auth.resetPasswordForEmail(trimmed, {
+        redirectTo: window.location.origin,
+      });
     } catch {
       // Intentionally swallow specific lookup errors to avoid account enumeration
     }
   };
 
   const logout = async () => {
-    if (auth.currentUser && role) {
+    if (user && role) {
       await writeAuditLog({
         actorRole: role,
         action: 'USER_SIGN_OUT',
         targetType: 'auth',
-        targetId: auth.currentUser.uid,
+        targetId: user.id,
         summary: 'User signed out',
       }).catch(() => undefined);
     }
-    await signOut(auth);
+    await supabase.auth.signOut();
   };
 
   return (

@@ -11,7 +11,8 @@ import {
   type DocumentCategory,
   type DocumentReviewStatus,
 } from './domain';
-import type { ClientDocumentRecord, ClientRecord, PaymentRecord } from './firestoreApi';
+import type { ClientDocumentRecord, ClientRecord, PaymentRecord } from './supabaseApi';
+import { downloadPrivateDocumentBlob } from './uploadClient';
 
 const SLOT_ORDER: Record<DocumentCategory, number> = {
   passport: 0,
@@ -47,23 +48,17 @@ function formatPaymentStatusLabel(status: 'unpaid' | 'partially_paid' | 'fully_p
 
 async function fetchAuthorizedDocumentBlob(
   clientId: string,
-  documentId: string,
-  displayName: string,
+  docRec: ClientDocumentRecord,
   token: string,
 ): Promise<Blob> {
-  const resp = await fetch(
-    `/api/documents/download?clientId=${encodeURIComponent(clientId)}&documentId=${encodeURIComponent(
-      documentId,
-    )}&disposition=inline`,
-    {
-      headers: { Authorization: `Bearer ${token}` },
-    },
-  );
-  if (!resp.ok) {
-    const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || `Unable to download "${displayName}" for PDF export.`);
-  }
-  return resp.blob();
+  return downloadPrivateDocumentBlob({
+    clientId,
+    documentId: docRec.id,
+    storagePath: docRec.storagePath,
+    displayName: docRec.displayName,
+    disposition: 'inline',
+    token,
+  });
 }
 
 async function rasterizeImageBlobToJpeg(blob: Blob): Promise<{
@@ -256,7 +251,7 @@ export async function buildClientBundlePdfBytes(
     options.onProgress?.(
       `Fetching ${getDocumentSlotLabel(d.category)} (${i + 1}/${orderedDocs.length})...`,
     );
-    const blob = await fetchAuthorizedDocumentBlob(options.client.id, d.id, d.displayName, options.token);
+    const blob = await fetchAuthorizedDocumentBlob(options.client.id, d, options.token);
     const isPdf =
       d.contentType === 'application/pdf' ||
       blob.type === 'application/pdf' ||

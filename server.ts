@@ -12,7 +12,11 @@ import {
   isValidFirestoreId,
   resolvePrivateStoragePath,
 } from './server/fileSecurity.ts';
-import { fetchAuthorizedFirestoreDoc, verifyBearerToken } from './server/firestoreRest.ts';
+import {
+  fetchAuthorizedClientDoc,
+  fetchAuthorizedDocumentRecord,
+  verifyBearerToken,
+} from './server/supabaseAuth.ts';
 import { MAX_DOCUMENT_UPLOAD_MB, sanitizeDisplayFilename } from './src/lib/domain.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -234,7 +238,7 @@ async function startServer() {
         });
       }
 
-      const clientDoc = await fetchAuthorizedFirestoreDoc(`clients/${clientId}`, rawToken);
+      const clientDoc = await fetchAuthorizedClientDoc(clientId, rawToken);
       if (!clientDoc || typeof clientDoc.employeeUid !== 'string') {
         return res.status(404).json({ error: 'Client record not found.' });
       }
@@ -453,8 +457,8 @@ async function startServer() {
           return res.status(400).json({ error: 'No file uploaded.' });
         }
 
-        // Enforce Firestore record ownership & active account status
-        const clientDoc = await fetchAuthorizedFirestoreDoc(`clients/${clientId}`, rawToken);
+        // Enforce PostgreSQL RLS record ownership & active account status
+        const clientDoc = await fetchAuthorizedClientDoc(clientId, rawToken);
         if (!clientDoc || typeof clientDoc.employeeUid !== 'string') {
           return res.status(404).json({ error: 'Client record not found.' });
         }
@@ -509,10 +513,7 @@ async function startServer() {
         return res.status(400).json({ error: 'Invalid document reference.' });
       }
 
-      const docRecord = await fetchAuthorizedFirestoreDoc(
-        `clients/${clientId}/documents/${documentId}`,
-        rawToken,
-      );
+      const docRecord = await fetchAuthorizedDocumentRecord(clientId, documentId, rawToken);
 
       if (!docRecord || typeof docRecord.storagePath !== 'string') {
         return res.status(404).json({ error: 'Document not found.' });
@@ -563,7 +564,7 @@ async function startServer() {
         return res.status(400).json({ error: 'Invalid cleanup request.' });
       }
 
-      const clientDoc = await fetchAuthorizedFirestoreDoc(`clients/${clientId}`, rawToken);
+      const clientDoc = await fetchAuthorizedClientDoc(clientId, rawToken);
       if (!clientDoc || typeof clientDoc.employeeUid !== 'string') {
         return res.status(403).json({ error: 'Access denied.' });
       }

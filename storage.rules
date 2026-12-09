@@ -8,22 +8,22 @@ service firebase.storage {
 
     function isAdmin() {
       return signedIn() && (
-        request.auth.token.email == 'worklinkinternational41@gmail.com'
-        || firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid))
+        (request.auth.token.email is string && request.auth.token.email.lower() == 'worklinkinternational41@gmail.com')
+        || firestore.exists(/databases/ai-studio-922ac081-e896-42d9-8b14-3feeb91aff66/documents/admins/$(request.auth.uid))
       );
     }
 
     function isActiveEmployee(employeeUid) {
       return signedIn()
         && request.auth.uid == employeeUid
-        && firestore.exists(/databases/(default)/documents/employees/$(employeeUid))
-        && firestore.get(/databases/(default)/documents/employees/$(employeeUid)).data.active == true
-        && firestore.get(/databases/(default)/documents/employees/$(employeeUid)).data.authUid == employeeUid;
+        && firestore.exists(/databases/ai-studio-922ac081-e896-42d9-8b14-3feeb91aff66/documents/employees/$(employeeUid))
+        && firestore.get(/databases/ai-studio-922ac081-e896-42d9-8b14-3feeb91aff66/documents/employees/$(employeeUid)).data.active == true
+        && firestore.get(/databases/ai-studio-922ac081-e896-42d9-8b14-3feeb91aff66/documents/employees/$(employeeUid)).data.authUid == employeeUid;
     }
 
     function ownsClient(employeeUid, clientId) {
-      return firestore.exists(/databases/(default)/documents/clients/$(clientId))
-        && firestore.get(/databases/(default)/documents/clients/$(clientId)).data.employeeUid == employeeUid;
+      return firestore.exists(/databases/ai-studio-922ac081-e896-42d9-8b14-3feeb91aff66/documents/clients/$(clientId))
+        && firestore.get(/databases/ai-studio-922ac081-e896-42d9-8b14-3feeb91aff66/documents/clients/$(clientId)).data.employeeUid == employeeUid;
     }
 
     function allowedUpload() {
@@ -38,14 +38,19 @@ service firebase.storage {
         isActiveEmployee(employeeUid) && ownsClient(employeeUid, clientId)
       );
 
-      allow create, update: if isAdmin() || (
-        isActiveEmployee(employeeUid)
-        && ownsClient(employeeUid, clientId)
-        && allowedUpload()
-        && category.matches('(passport|citizenship_front|citizenship_back|passport_size|other)')
-      );
+      allow create, update: if (
+        isAdmin()
+        || (
+          isActiveEmployee(employeeUid)
+          && ownsClient(employeeUid, clientId)
+        )
+      )
+      && allowedUpload()
+      && category.matches('(passport|citizenship_front|citizenship_back|passport_size|other)');
 
-      allow delete: if isAdmin();
+      allow delete: if isAdmin() || (
+        isActiveEmployee(employeeUid) && ownsClient(employeeUid, clientId)
+      );
     }
 
     // Default deny for every other object path.
