@@ -1,4 +1,8 @@
-import 'dotenv/config';
+try {
+  process.loadEnvFile?.();
+} catch {
+  // Optional .env file
+}
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1019,8 +1023,13 @@ async function startServer() {
     }
   });
 
-  // Mount Vite in dev or serve built assets in production
-  if (process.env.NODE_ENV !== 'production') {
+  // Mount Vite in dev or serve built assets in production / npm start
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const serveBuiltDist =
+    (process.env.NODE_ENV === 'production' || process.env.npm_lifecycle_event === 'start') &&
+    fs.existsSync(path.join(distDir, 'index.html'));
+
+  if (!serveBuiltDist) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -1028,7 +1037,6 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir, { index: false }));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
