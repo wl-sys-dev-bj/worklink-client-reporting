@@ -1,8 +1,12 @@
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  inspectMagicBytesFromFile,
   isAllowedCategory,
   isValidFirestoreId,
+  normalizeClaimedMime,
   resolvePrivateStoragePath,
   validateFileMagicBytes,
 } from '../server/fileSecurity';
@@ -36,6 +40,34 @@ describe('Server-Side File Magic-Byte & Path Security', () => {
       detectedMime: 'application/pdf',
       extension: 'pdf',
     });
+  });
+
+  it('accepts mobile MIME aliases and empty claimed MIME when magic bytes match', () => {
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x10]);
+    expect(validateFileMagicBytes(jpeg, '').valid).toBe(true);
+    expect(validateFileMagicBytes(jpeg, 'image/jpg').valid).toBe(true);
+    expect(validateFileMagicBytes(jpeg, 'image/pjpeg').valid).toBe(true);
+    expect(validateFileMagicBytes(jpeg, 'application/octet-stream').valid).toBe(true);
+    expect(normalizeClaimedMime('IMAGE/JPG; charset=utf-8')).toBe('image/jpeg');
+
+    const pdf = Buffer.from('%PDF-1.5\n...', 'utf8');
+    expect(validateFileMagicBytes(pdf, 'application/x-pdf').valid).toBe(true);
+    expect(validateFileMagicBytes(pdf, '').valid).toBe(true);
+  });
+
+  it('inspects magic bytes directly from a file on disk without loading full file into RAM', async () => {
+    const tmpFile = path.join(os.tmpdir(), `worklink-magic-test-${Date.now()}.bin`);
+    await fs.promises.writeFile(tmpFile, Buffer.from('%PDF-1.7\n%test-content'));
+    try {
+      const result = await inspectMagicBytesFromFile(tmpFile, '');
+      expect(result).toEqual({
+        valid: true,
+        detectedMime: 'application/pdf',
+        extension: 'pdf',
+      });
+    } finally {
+      await fs.promises.unlink(tmpFile).catch(() => undefined);
+    }
   });
 
   it('rejects executable/HTML payloads masquerading as images or PDFs', () => {

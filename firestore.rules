@@ -175,7 +175,7 @@ service cloud.firestore {
         && data.storagePath.matches('^employees/[a-zA-Z0-9_\\-]+/clients/[a-zA-Z0-9_\\-]+/(passport|citizenship_front|citizenship_back|passport_size|other)/[a-zA-Z0-9_.\\-]+$')
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 180
         && data.contentType in ['image/jpeg', 'image/png', 'image/webp', 'application/pdf']
-        && data.sizeBytes is int && data.sizeBytes > 0 && data.sizeBytes <= 10485760
+        && data.sizeBytes is int && data.sizeBytes > 0 && data.sizeBytes <= 209715200
         && isValidId(data.uploadedByUid)
         && data.uploadedAt is timestamp
         && data.reviewStatus in ['pending', 'verified', 'needs_reupload']

@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import type { AllowedDocumentMimeType, DocumentCategory } from '../src/lib/domain.ts';
 
@@ -22,6 +23,18 @@ export interface MagicByteValidationResult {
   detectedMime?: AllowedDocumentMimeType;
   extension?: 'jpg' | 'png' | 'webp' | 'pdf';
   error?: string;
+}
+
+/**
+ * Normalizes common mobile/browser MIME aliases while keeping security allowlists strict.
+ */
+export function normalizeClaimedMime(claimedMime?: string): string {
+  const clean = (claimedMime || '').split(';')[0].trim().toLowerCase();
+  if (!clean) return '';
+  if (clean === 'image/jpg' || clean === 'image/pjpeg') return 'image/jpeg';
+  if (clean === 'image/x-png') return 'image/png';
+  if (clean === 'application/x-pdf' || clean === 'application/acrobat') return 'application/pdf';
+  return clean;
 }
 
 /**
@@ -77,8 +90,9 @@ export function validateFileMagicBytes(buffer: Buffer, claimedMime?: string): Ma
     };
   }
 
-  // Reject deceptive MIME mismatches (e.g. claiming image/jpeg while uploading a PDF)
-  if (claimedMime && claimedMime !== 'application/octet-stream' && claimedMime !== detectedMime) {
+  const normalizedClaimed = normalizeClaimedMime(claimedMime);
+  // Reject deceptive MIME mismatches (e.g. claiming image/png while uploading a PDF)
+  if (normalizedClaimed && normalizedClaimed !== 'application/octet-stream' && normalizedClaimed !== detectedMime) {
     return {
       valid: false,
       error: `File content (${detectedMime}) does not match declared file type (${claimedMime}).`,
@@ -86,6 +100,23 @@ export function validateFileMagicBytes(buffer: Buffer, claimedMime?: string): Ma
   }
 
   return { valid: true, detectedMime, extension };
+}
+
+/**
+ * Reads only the first 64 bytes of a file on disk to validate magic bytes without loading 200 MB into RAM.
+ */
+export async function inspectMagicBytesFromFile(
+  filePath: string,
+  claimedMime?: string,
+): Promise<MagicByteValidationResult> {
+  const fh = await fs.promises.open(filePath, 'r');
+  try {
+    const header = Buffer.alloc(64);
+    const { bytesRead } = await fh.read(header, 0, 64, 0);
+    return validateFileMagicBytes(header.subarray(0, bytesRead), claimedMime);
+  } finally {
+    await fh.close();
+  }
 }
 
 const STORAGE_PATH_REGEX =

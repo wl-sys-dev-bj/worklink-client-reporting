@@ -4,6 +4,7 @@ import { PDFDocument } from 'pdf-lib';
 import {
   calculateClientBalances,
   DOCUMENT_SLOTS,
+  formatFileSize,
   formatPaisaToNpr,
   maskPassportNumber,
   sanitizeDisplayFilename,
@@ -211,7 +212,7 @@ function appendClientCoverSummary(
       getDocumentSlotLabel(d.category),
       d.displayName,
       d.contentType.split('/')[1]?.toUpperCase() || d.contentType,
-      `${(d.sizeBytes / 1024).toFixed(1)} KB`,
+      formatFileSize(d.sizeBytes),
       formatReviewStatusLabel(d.reviewStatus),
     ]),
     styles: { fontSize: 8, cellPadding: 2 },

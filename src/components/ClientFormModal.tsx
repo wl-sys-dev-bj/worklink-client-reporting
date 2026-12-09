@@ -2,20 +2,22 @@ import React, { useEffect, useState } from 'react';
 import { FileCheck, Paperclip, Trash2, Upload, X } from 'lucide-react';
 import { auth } from '../lib/firebase';
 import {
-  ALLOWED_DOCUMENT_MIME_TYPES,
   calculateClientBalances,
   DOCUMENT_SLOTS,
+  formatFileSize,
   formatPaisaToNpr,
   isValidDateYmd,
   isValidOptionalEmail,
   isValidPassportNumber,
   isValidPhoneNumber,
+  MAX_DOCUMENT_UPLOAD_MB,
   paisaToDecimalInput,
   parseNprToPaisa,
   type DocumentCategory,
   type PaymentMethod,
   type UserRole,
 } from '../lib/domain';
+import { prepareFileForUpload, uploadPrivateDocumentFile } from '../lib/uploadClient';
 import {
   addClientPayment,
   createClientRecord,
@@ -28,62 +30,6 @@ import {
   type EmployeeInviteRecord,
   type EmployeeRecord,
 } from '../lib/firestoreApi';
-
-const MAX_FILE_BYTES = 10 * 1024 * 1024;
-
-function validateSelectedFile(file: File): string | null {
-  if (!(ALLOWED_DOCUMENT_MIME_TYPES as readonly string[]).includes(file.type)) {
-    return `${file.name}: unsupported format. Only JPEG, PNG, WebP, or PDF are accepted.`;
-  }
-  if (file.size <= 0 || file.size > MAX_FILE_BYTES) {
-    return `${file.name}: file size must be between 1 byte and 10 MB.`;
-  }
-  return null;
-}
-
-async function uploadSinglePrivateFile(
-  clientId: string,
-  category: DocumentCategory,
-  file: File,
-  token: string,
-): Promise<{
-  storagePath: string;
-  displayName: string;
-  contentType: string;
-  sizeBytes: number;
-}> {
-  const formData = new FormData();
-  formData.append('clientId', clientId);
-  formData.append('category', category);
-  formData.append('file', file);
-
-  const response = await fetch('/api/documents/upload', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-    },
-    body: formData,
-  });
-
-  const data = (await response.json().catch(() => ({}))) as {
-    error?: string;
-    storagePath?: string;
-    displayName?: string;
-    contentType?: string;
-    sizeBytes?: number;
-  };
-
-  if (!response.ok || !data.storagePath) {
-    throw new Error(data.error || `Failed to upload ${file.name}.`);
-  }
-
-  return {
-    storagePath: data.storagePath,
-    displayName: data.displayName || file.name,
-    contentType: data.contentType || file.type,
-    sizeBytes: data.sizeBytes || file.size,
-  };
-}
 
 export function ClientFormModal({
   open,
@@ -135,6 +81,7 @@ export function ClientFormModal({
   );
 
   const [error, setError] = useState<string | null>(null);
+  const [docError, setDocError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [savingProgressText, setSavingProgressText] = useState<string | null>(null);
 
@@ -174,28 +121,38 @@ export function ClientFormModal({
 
   const hasInitialPayment = !editingClient && initialPaidInput.trim() !== '' && parsedInitialPaidPreview > 0;
 
-  const handleStageSingleFile = (category: Exclude<DocumentCategory, 'other'>, file: File | null) => {
+  const handleStageSingleFile = async (
+    category: Exclude<DocumentCategory, 'other'>,
+    file: File | null,
+  ) => {
     setError(null);
+    setDocError(null);
     if (!file) return;
-    const validationErr = validateSelectedFile(file);
-    if (validationErr) {
-      setError(validationErr);
-      return;
+    try {
+      const prepared = await prepareFileForUpload(file);
+      setStagedSingleFiles((prev) => ({ ...prev, [category]: prepared.file }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to stage selected file.';
+      setDocError(msg);
+      onToast('error', msg);
     }
-    setStagedSingleFiles((prev) => ({ ...prev, [category]: file }));
   };
 
-  const handleStageOtherFiles = (files: FileList | null) => {
+  const handleStageOtherFiles = async (files: File[]) => {
     setError(null);
-    if (!files || files.length === 0) return;
+    setDocError(null);
+    if (files.length === 0) return;
     const accepted: File[] = [];
-    for (const f of Array.from(files)) {
-      const validationErr = validateSelectedFile(f);
-      if (validationErr) {
-        setError(validationErr);
+    for (const f of files) {
+      try {
+        const prepared = await prepareFileForUpload(f);
+        accepted.push(prepared.file);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to stage selected file.';
+        setDocError(msg);
+        onToast('error', msg);
         return;
       }
-      accepted.push(f);
     }
     setStagedOtherFiles((prev) => [...prev, ...accepted]);
   };
@@ -382,12 +339,17 @@ export function ClientFormModal({
             `Uploading ${item.file.name} (${i + 1}/${uploadQueue.length})...`,
           );
 
-          const uploadedMeta = await uploadSinglePrivateFile(
-            targetClientId,
-            item.category,
-            item.file,
+          const uploadedMeta = await uploadPrivateDocumentFile({
+            clientId: targetClientId,
+            category: item.category,
+            rawFile: item.file,
             token,
-          );
+            onProgress: (pct) => {
+              setSavingProgressText(
+                `Uploading ${item.file.name} (${i + 1}/${uploadQueue.length}) · ${pct}%`,
+              );
+            },
+          });
 
           const latestClient = currentClient
             ? {
@@ -766,12 +728,20 @@ export function ClientFormModal({
 
           {/* Media & Identity Document Slots */}
           <div className="pt-4 border-t border-slate-200 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-slate-900">
                 Identity &amp; Supporting Documents
               </h3>
-              <span className="text-xs text-slate-500">JPEG, PNG, WebP, PDF · Max 10 MB</span>
+              <span className="text-xs text-slate-500">
+                JPEG, PNG, WebP, PDF · Max {MAX_DOCUMENT_UPLOAD_MB} MB/file
+              </span>
             </div>
+
+            {docError && (
+              <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
+                {docError}
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {DOCUMENT_SLOTS.filter((s) => s.category !== 'other').map((slot) => {
@@ -789,17 +759,18 @@ export function ClientFormModal({
                         <div className="text-xs font-semibold text-slate-900">{slot.label}</div>
                         <div className="text-[11px] text-slate-500">Required slot</div>
                       </div>
-                      <label className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100 cursor-pointer shrink-0">
+                      <label className="relative overflow-hidden inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100 cursor-pointer shrink-0">
                         <Upload className="w-3 h-3" />
                         {stagedFile || existingDoc ? 'Replace' : 'Choose'}
                         <input
                           type="file"
-                          className="sr-only"
-                          accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf"
+                          aria-label={`Choose ${slot.label}`}
+                          className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                          accept="image/*,application/pdf,.pdf"
                           onChange={(e) => {
                             const f = e.target.files?.[0] || null;
                             e.target.value = '';
-                            handleStageSingleFile(cat, f);
+                            void handleStageSingleFile(cat, f);
                           }}
                         />
                       </label>
@@ -807,7 +778,9 @@ export function ClientFormModal({
 
                     {stagedFile ? (
                       <div className="flex items-center justify-between gap-2 text-xs text-blue-700 bg-blue-50 border border-blue-200 rounded px-2.5 py-1.5">
-                        <span className="truncate font-medium">{stagedFile.name}</span>
+                        <span className="truncate font-medium">
+                          {stagedFile.name} ({formatFileSize(stagedFile.size)})
+                        </span>
                         <button
                           type="button"
                           onClick={() =>
@@ -846,18 +819,19 @@ export function ClientFormModal({
                       PPC, medical reports, or supporting papers (multiple files allowed)
                     </div>
                   </div>
-                  <label className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100 cursor-pointer shrink-0">
+                  <label className="relative overflow-hidden inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-100 cursor-pointer shrink-0">
                     <Paperclip className="w-3 h-3" />
                     Add Files
                     <input
                       type="file"
                       multiple
-                      className="sr-only"
-                      accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf"
+                      aria-label="Add supporting files"
+                      className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                      accept="image/*,application/pdf,.pdf"
                       onChange={(e) => {
-                        const list = e.target.files;
-                        handleStageOtherFiles(list);
+                        const list = Array.from(e.target.files ?? []);
                         e.target.value = '';
+                        void handleStageOtherFiles(list);
                       }}
                     />
                   </label>
@@ -870,7 +844,9 @@ export function ClientFormModal({
                         key={`${f.name}-${idx}`}
                         className="flex items-center justify-between gap-2 text-xs text-blue-700 bg-blue-50 border border-blue-200 rounded px-2.5 py-1.5"
                       >
-                        <span className="truncate">{f.name}</span>
+                        <span className="truncate">
+                          {f.name} ({formatFileSize(f.size)})
+                        </span>
                         <button
                           type="button"
                           onClick={() =>

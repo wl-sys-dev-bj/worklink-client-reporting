@@ -21,15 +21,18 @@ import {
   calculateClientBalances,
   DOCUMENT_SLOTS,
   formatDateTime,
+  formatFileSize,
   formatPaisaToNpr,
   isValidDateYmd,
   maskPassportNumber,
+  MAX_DOCUMENT_UPLOAD_MB,
   parseNprToPaisa,
   type DocumentCategory,
   type DocumentReviewStatus,
   type PaymentMethod,
   type UserRole,
 } from '../lib/domain';
+import { uploadPrivateDocumentFile } from '../lib/uploadClient';
 import {
   addAdminAdjustment,
   addClientPayment,
@@ -268,16 +271,6 @@ export function ClientDetailView({
   const handleFileUpload = async (category: DocumentCategory, file: File | null) => {
     if (!file || !client) return;
 
-    const allowed = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
-    if (!allowed.includes(file.type)) {
-      onToast('error', 'Unsupported file type. Only JPEG, PNG, WebP, and PDF files are accepted.');
-      return;
-    }
-    if (file.size > 10 * 1024 * 1024) {
-      onToast('error', 'File exceeds the 10 MB maximum limit.');
-      return;
-    }
-
     const token = await auth.currentUser?.getIdToken();
     if (!token) {
       onToast('error', 'Authentication expired. Please sign in again.');
@@ -285,57 +278,15 @@ export function ClientDetailView({
     }
 
     setUploadingSlot(category);
-    setUploadProgress(5);
+    setUploadProgress(2);
 
     try {
-      const formData = new FormData();
-      formData.append('clientId', client.id);
-      formData.append('category', category);
-      formData.append('file', file);
-
-      const uploadRes = await new Promise<{
-        storagePath: string;
-        displayName: string;
-        contentType: string;
-        sizeBytes: number;
-      }>((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open('POST', '/api/documents/upload');
-        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
-
-        xhr.upload.onprogress = (evt) => {
-          if (evt.lengthComputable) {
-            const pct = Math.min(95, Math.round((evt.loaded / evt.total) * 100));
-            setUploadProgress(pct);
-          }
-        };
-
-        xhr.onload = () => {
-          try {
-            const parsed = JSON.parse(xhr.responseText || '{}') as {
-              error?: string;
-              storagePath?: string;
-              displayName?: string;
-              contentType?: string;
-              sizeBytes?: number;
-            };
-            if (xhr.status >= 200 && xhr.status < 300 && parsed.storagePath) {
-              resolve({
-                storagePath: parsed.storagePath,
-                displayName: parsed.displayName || file.name,
-                contentType: parsed.contentType || file.type,
-                sizeBytes: parsed.sizeBytes || file.size,
-              });
-            } else {
-              reject(new Error(parsed.error || `Upload failed (${xhr.status}).`));
-            }
-          } catch {
-            reject(new Error('Invalid server response during upload.'));
-          }
-        };
-
-        xhr.onerror = () => reject(new Error('Network error while uploading file.'));
-        xhr.send(formData);
+      const uploadRes = await uploadPrivateDocumentFile({
+        clientId: client.id,
+        category,
+        rawFile: file,
+        token,
+        onProgress: (pct) => setUploadProgress(pct),
       });
 
       const saved = await saveUploadedClientDocument({
@@ -965,7 +916,7 @@ export function ClientDetailView({
               </span>
             </div>
             <span className="font-mono-tabular text-slate-500">
-              Allowed: JPEG, PNG, WebP, PDF · Max 10 MB/file
+              Allowed: JPEG, PNG, WebP, PDF · Max {MAX_DOCUMENT_UPLOAD_MB} MB/file
             </span>
           </div>
 
@@ -997,7 +948,7 @@ export function ClientDetailView({
                     </div>
 
                     <label
-                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
+                      className={`relative overflow-hidden inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border cursor-pointer transition-colors whitespace-nowrap shrink-0 ${
                         slotDocs.length > 0 && !slot.multiple
                           ? 'text-slate-700 bg-white border-slate-300 hover:bg-slate-50'
                           : 'text-white bg-slate-900 border-slate-900 hover:bg-slate-800'
@@ -1016,8 +967,9 @@ export function ClientDetailView({
                       )}
                       <input
                         type="file"
-                        className="sr-only"
-                        accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf"
+                        aria-label={`Upload ${slot.label}`}
+                        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                        accept="image/*,application/pdf,.pdf"
                         disabled={Boolean(uploadingSlot)}
                         onChange={(e) => {
                           const file = e.target.files?.[0] || null;
@@ -1067,7 +1019,7 @@ export function ClientDetailView({
                                 </span>
                               </div>
                               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 font-mono-tabular">
-                                <span>{(docRec.sizeBytes / 1024).toFixed(1)} KB</span>
+                                <span>{formatFileSize(docRec.sizeBytes)}</span>
                                 <span aria-hidden="true">·</span>
                                 <span>{formatDateTime(docRec.uploadedAt)}</span>
                                 <span aria-hidden="true">·</span>
@@ -1245,7 +1197,7 @@ export function ClientDetailView({
                           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 font-mono-tabular">
                             <span>{formatLabel}</span>
                             <span aria-hidden="true">·</span>
-                            <span>{(docRec.sizeBytes / 1024).toFixed(1)} KB</span>
+                            <span>{formatFileSize(docRec.sizeBytes)}</span>
                             <span aria-hidden="true">·</span>
                             <span>{formatDateTime(docRec.uploadedAt)}</span>
                             <span aria-hidden="true">·</span>

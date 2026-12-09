@@ -14,6 +14,9 @@ export type DocumentCompleteness = 'incomplete' | 'complete';
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'worklinkinternational41@gmail.com';
 
+export const MAX_DOCUMENT_UPLOAD_MB = 200;
+export const MAX_DOCUMENT_UPLOAD_BYTES = MAX_DOCUMENT_UPLOAD_MB * 1024 * 1024; // 200 MB
+
 export const ALLOWED_DOCUMENT_MIME_TYPES = [
   'image/jpeg',
   'image/png',
@@ -22,6 +25,14 @@ export const ALLOWED_DOCUMENT_MIME_TYPES = [
 ] as const;
 
 export type AllowedDocumentMimeType = (typeof ALLOWED_DOCUMENT_MIME_TYPES)[number];
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 1 : 2)} MB`;
+  }
+  return `${Math.max(0.1, bytes / 1024).toFixed(1)} KB`;
+}
 
 export const REQUIRED_DOCUMENT_CATEGORIES: readonly DocumentCategory[] = [
   'passport',

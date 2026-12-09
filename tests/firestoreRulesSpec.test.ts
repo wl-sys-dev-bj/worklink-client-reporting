@@ -33,8 +33,9 @@ describe('Security Rules Structural & Invariant Verification', () => {
     expect(firestoreRules).toContain("(data.paymentMethod != 'bank_transfer' || data.accountHolderName.size() >= 2)");
   });
 
-  it('forbids public storage reads and enforces 10 MB + MIME allowlist', () => {
-    expect(storageRules).toContain('request.resource.size <= 10 * 1024 * 1024');
+  it('forbids public storage reads and enforces 200 MB + MIME allowlist', () => {
+    expect(firestoreRules).toContain('data.sizeBytes <= 209715200');
+    expect(storageRules).toContain('request.resource.size <= 200 * 1024 * 1024');
     expect(storageRules).toContain('image/(jpeg|png|webp)|application/pdf');
   });
 });
