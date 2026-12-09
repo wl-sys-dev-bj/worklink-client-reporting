@@ -469,6 +469,11 @@ export class PortalSqliteStore {
     user: DbSessionUser;
   } {
     const cleanEmail = email.trim().toLowerCase();
+    if (cleanEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
+      throw new Error(
+        `${BOOTSTRAP_ADMIN_EMAIL} is the Primary Administrator account. Use Staff / Admin Sign In instead.`,
+      );
+    }
     if (!isValidRequiredEmail(cleanEmail)) {
       throw new Error('Enter a valid provisioned employee email.');
     }

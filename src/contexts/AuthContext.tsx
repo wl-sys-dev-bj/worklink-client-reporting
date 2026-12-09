@@ -27,6 +27,7 @@ interface AuthContextValue {
   employeeProfile: EmployeeRecord | null;
   authError: string | null;
   needsAdminSetup: boolean;
+  backendUnavailable: boolean;
   adminEmail: string;
   setupInitialAdmin: (email: string, password: string) => Promise<void>;
   activateProvisionedEmployee: (email: string, password: string) => Promise<void>;
@@ -46,14 +47,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [employeeProfile, setEmployeeProfile] = useState<EmployeeRecord | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
+  const [backendUnavailable, setBackendUnavailable] = useState(false);
   const [adminEmail, setAdminEmail] = useState<string>(BOOTSTRAP_ADMIN_EMAIL);
 
   const refreshBootstrapStatus = useCallback(async () => {
     try {
       const status = await fetchAuthBootstrapStatus();
+      setBackendUnavailable(false);
       setNeedsAdminSetup(status.needsAdminSetup);
       setAdminEmail(status.adminEmail || BOOTSTRAP_ADMIN_EMAIL);
     } catch {
+      setBackendUnavailable(true);
       setNeedsAdminSetup(false);
     }
   }, []);
@@ -150,6 +154,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         employeeProfile,
         authError,
         needsAdminSetup,
+        backendUnavailable,
         adminEmail,
         setupInitialAdmin,
         activateProvisionedEmployee,

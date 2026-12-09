@@ -5,6 +5,7 @@ import { useAuth } from '../contexts/AuthContext';
 export function LoginPage() {
   const {
     needsAdminSetup,
+    backendUnavailable,
     adminEmail,
     setupInitialAdmin,
     activateProvisionedEmployee,
@@ -59,6 +60,12 @@ export function LoginPage() {
     }
 
     if (mode === 'activate') {
+      if (email.trim().toLowerCase() === adminEmail.toLowerCase()) {
+        setValidationError(
+          `${adminEmail} is the Primary Administrator account. Switch to "Staff / Admin Sign In" above.`,
+        );
+        return;
+      }
       if (password !== confirmPassword) {
         setValidationError('Passwords do not match.');
         return;
@@ -96,6 +103,22 @@ export function LoginPage() {
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-6">
+          {backendUnavailable && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900 space-y-1 leading-relaxed"
+            >
+              <div className="font-semibold">Node.js + Internal SQLite Backend Not Running (404)</div>
+              <p>
+                This domain is serving static files without the Express + SQLite server. Static-only
+                hosts like Vercel cannot execute <code className="font-mono">server.ts</code> or persist{' '}
+                <code className="font-mono">node:sqlite</code>. Run{' '}
+                <code className="font-mono">npm run build &amp;&amp; npm start</code> on a Node.js v22+
+                host with persistent disk storage (or open the AI Studio Development/Shared App URL).
+              </p>
+            </div>
+          )}
+
           {needsAdminSetup ? (
             <>
               <div className="space-y-1">

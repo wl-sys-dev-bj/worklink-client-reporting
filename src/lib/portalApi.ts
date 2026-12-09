@@ -184,16 +184,33 @@ async function apiFetch<T>(
     cache: 'no-store',
   });
 
-  const payload = (await resp.json().catch(() => ({}))) as T & {
-    error?: string;
-    deactivated?: boolean;
-  };
+  const contentType = resp.headers.get('content-type') || '';
+  const isJson = contentType.includes('application/json');
+  const payload = isJson
+    ? ((await resp.json().catch(() => ({}))) as T & {
+        error?: string;
+        deactivated?: boolean;
+      })
+    : ({} as T & { error?: string; deactivated?: boolean });
 
   if (!resp.ok) {
+    if (resp.status === 404 && !payload?.error) {
+      throw new ApiRequestError(
+        'Node.js + SQLite backend API was not found (404). This portal cannot run on static-only hosting (such as Vercel); start the full Node.js server with "npm run build && npm start".',
+        404,
+      );
+    }
     throw new ApiRequestError(
       payload?.error || `Request failed (${resp.status}).`,
       resp.status,
       payload?.deactivated,
+    );
+  }
+
+  if (!isJson) {
+    throw new ApiRequestError(
+      'Backend API returned HTML instead of JSON. Ensure the Node.js Express server (server.ts) is serving this app.',
+      502,
     );
   }
 
@@ -205,7 +222,13 @@ async function apiFetch<T>(
 // -----------------------------------------------------------------------------
 
 export async function fetchAuthBootstrapStatus(): Promise<AuthBootstrapStatus> {
-  return apiFetch<AuthBootstrapStatus>('/api/auth/bootstrap-status', { requireAuth: false });
+  const data = await apiFetch<AuthBootstrapStatus>('/api/auth/bootstrap-status', {
+    requireAuth: false,
+  });
+  if (typeof data?.needsAdminSetup !== 'boolean') {
+    throw new ApiRequestError('Unexpected bootstrap response from server.', 502);
+  }
+  return data;
 }
 
 export async function setupAdminAccount(
