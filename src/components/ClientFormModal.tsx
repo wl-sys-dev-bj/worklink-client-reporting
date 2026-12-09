@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { FileCheck, Paperclip, Trash2, Upload, X } from 'lucide-react';
-import { getAccessToken, supabase } from '../lib/supabase';
+import { getAccessToken } from '../lib/portalApi';
 import {
   calculateClientBalances,
   DOCUMENT_SLOTS,
@@ -33,7 +33,7 @@ import {
   type ClientRecord,
   type EmployeeInviteRecord,
   type EmployeeRecord,
-} from '../lib/supabaseApi';
+} from '../lib/portalApi';
 
 export function ClientFormModal({
   open,
@@ -335,8 +335,7 @@ export function ClientFormModal({
       // Upload staged documents sequentially with accurate cumulative document counts
       if (uploadQueue.length > 0 && token) {
         const currentClient = await fetchClientById(targetClientId);
-        const { data: userData } = await supabase.auth.getUser();
-        const actorUserId = userData.user?.id;
+        const actorUserId = employeeProfile?.uid || currentClient?.employeeUid || ownerUid;
         let cumulativeDocs = editingClient ? [...existingDocs] : [];
 
         for (let i = 0; i < uploadQueue.length; i++) {

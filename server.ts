@@ -2,7 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import express from 'express';
+import express, { type Request, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
 import multer from 'multer';
@@ -12,12 +12,8 @@ import {
   isValidFirestoreId,
   resolvePrivateStoragePath,
 } from './server/fileSecurity.ts';
-import {
-  fetchAuthorizedClientDoc,
-  fetchAuthorizedDocumentRecord,
-  verifyBearerToken,
-} from './server/supabaseAuth.ts';
-import { MAX_DOCUMENT_UPLOAD_MB, sanitizeDisplayFilename } from './src/lib/domain.ts';
+import { PortalSqliteStore, type DbSessionUser } from './server/sqliteDb.ts';
+import { MAX_DOCUMENT_UPLOAD_MB, sanitizeDisplayFilename, type DocumentCategory } from './src/lib/domain.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_UPLOAD_MB = Math.min(
@@ -25,7 +21,7 @@ const MAX_UPLOAD_MB = Math.min(
   Math.max(1, Number(process.env.MAX_UPLOAD_MB) || MAX_DOCUMENT_UPLOAD_MB),
 );
 const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
-const CHUNK_SIZE_BYTES = 2 * 1024 * 1024; // 2 MB chunks (safe across mobile, Cloud Run, & proxies)
+const CHUNK_SIZE_BYTES = 2 * 1024 * 1024; // 2 MB chunks (safe across mobile, Node, & proxies)
 const MAX_CHUNK_UPLOAD_BYTES = 8 * 1024 * 1024;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -37,6 +33,8 @@ const TMP_UPLOAD_DIR = path.join(PRIVATE_STORAGE_DIR, '.tmp');
 
 fs.mkdirSync(PRIVATE_STORAGE_DIR, { recursive: true, mode: 0o700 });
 fs.mkdirSync(TMP_UPLOAD_DIR, { recursive: true, mode: 0o700 });
+
+const dbStore = new PortalSqliteStore();
 
 interface ChunkSessionMeta {
   uploadId: string;
@@ -138,13 +136,60 @@ async function cleanupStaleTempFiles(): Promise<void> {
   }
 }
 
-const authAndApiLimiter = rateLimit({
+function requireSession(req: Request, res: Response): DbSessionUser | null {
+  try {
+    return dbStore.verifyBearerSession(req.headers.authorization);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg.startsWith('DEACTIVATED:')) {
+      res.status(403).json({
+        error: msg.replace(/^DEACTIVATED:\s*/, ''),
+        deactivated: true,
+      });
+      return null;
+    }
+    res.status(401).json({ error: 'Authentication required. Please sign in again.' });
+    return null;
+  }
+}
+
+function handleDomainError(res: Response, err: unknown, fallbackMessage: string): Response {
+  const errObj = err as { statusCode?: number; message?: string };
+  if (errObj?.statusCode === 403) {
+    return res.status(403).json({ error: errObj.message || 'Access denied.' });
+  }
+  const msg = errObj?.message || fallbackMessage;
+  if (msg.toLowerCase().includes('not found')) {
+    return res.status(404).json({ error: msg });
+  }
+  if (msg.toLowerCase().includes('authorization required')) {
+    return res.status(403).json({ error: msg });
+  }
+  if (
+    msg.includes('SQLITE_') ||
+    msg.toLowerCase().includes('syntax error') ||
+    msg.toLowerCase().includes('no such table')
+  ) {
+    return res.status(500).json({ error: fallbackMessage });
+  }
+  return res.status(400).json({ error: msg });
+}
+
+const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 300,
+  max: 600,
   standardHeaders: true,
   legacyHeaders: false,
   skip: (req) => req.path === '/documents/upload/chunk',
   message: { error: 'Too many requests. Please wait a few minutes and try again.' },
+});
+
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 40,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many authentication attempts. Please wait a few minutes and try again.' },
 });
 
 const uploadLimiter = rateLimit({
@@ -169,13 +214,11 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
 
-  // Clean stale temporary upload files on startup and periodically
   void cleanupStaleTempFiles();
   setInterval(() => {
     void cleanupStaleTempFiles();
   }, 30 * 60 * 1000).unref();
 
-  // Security headers compatible with AI Studio iframe embedding and Firebase Auth Google popups
   app.use(
     helmet({
       frameguard: false,
@@ -187,12 +230,13 @@ async function startServer() {
   );
 
   app.use(express.json({ limit: '256kb' }));
-  app.use('/api', authAndApiLimiter);
+  app.use('/api', apiLimiter);
 
-  // Health & policy endpoint
+  // Health & policy endpoints
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
+      database: 'node:sqlite',
       maxUploadMb: MAX_UPLOAD_MB,
       maxUploadBytes: MAX_UPLOAD_BYTES,
       chunkSizeBytes: CHUNK_SIZE_BYTES,
@@ -200,26 +244,453 @@ async function startServer() {
     });
   });
 
-  app.get('/api/config/upload-policy', async (req, res) => {
+  app.get('/api/config/upload-policy', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    res.json({
+      maxUploadMb: MAX_UPLOAD_MB,
+      maxUploadBytes: MAX_UPLOAD_BYTES,
+      chunkSizeBytes: CHUNK_SIZE_BYTES,
+      allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'],
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Authentication Endpoints (Node.js Internal SQLite + scrypt + Bearer Sessions)
+  // ---------------------------------------------------------------------------
+
+  app.get('/api/auth/bootstrap-status', (_req, res) => {
+    res.json(dbStore.getAuthBootstrapStatus());
+  });
+
+  app.post('/api/auth/setup-admin', authLimiter, (req, res) => {
     try {
-      await verifyBearerToken(req.headers.authorization);
-      res.json({
-        maxUploadMb: MAX_UPLOAD_MB,
-        maxUploadBytes: MAX_UPLOAD_BYTES,
-        chunkSizeBytes: CHUNK_SIZE_BYTES,
-        allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'],
-      });
-    } catch {
-      res.status(401).json({ error: 'Authentication required.' });
+      const email = String(req.body?.email ?? '');
+      const password = String(req.body?.password ?? '');
+      const result = dbStore.setupInitialAdmin(email, password);
+      return res.status(201).json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to configure initial administrator.';
+      return res.status(400).json({ error: msg });
     }
   });
 
-  /**
-   * Initialize a resumable chunked upload (used for files > 2 MB up to 200 MB, including mobile uploads).
-   */
-  app.post('/api/documents/upload/init', uploadLimiter, async (req, res) => {
+  app.post('/api/auth/activate-employee', authLimiter, (req, res) => {
     try {
-      const { decoded, rawToken } = await verifyBearerToken(req.headers.authorization);
+      const email = String(req.body?.email ?? '');
+      const password = String(req.body?.password ?? '');
+      const result = dbStore.activateProvisionedEmployee(email, password);
+      return res.status(201).json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to activate employee account.';
+      if (msg.toLowerCase().includes('deactivated')) {
+        return res.status(403).json({ error: msg, deactivated: true });
+      }
+      return res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/auth/login', authLimiter, (req, res) => {
+    try {
+      const email = String(req.body?.email ?? '');
+      const password = String(req.body?.password ?? '');
+      const result = dbStore.loginWithEmailPassword(email, password);
+      return res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.startsWith('DEACTIVATED:')) {
+        return res.status(403).json({
+          error: msg.replace(/^DEACTIVATED:\s*/, ''),
+          deactivated: true,
+        });
+      }
+      return res.status(401).json({ error: 'Invalid email or password.' });
+    }
+  });
+
+  app.get('/api/auth/me', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    return res.json({ user });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    let user: DbSessionUser | null = null;
+    try {
+      user = dbStore.verifyBearerSession(req.headers.authorization);
+    } catch {
+      user = null;
+    }
+    dbStore.revokeSession(req.headers.authorization, user);
+    return res.json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Employee Directory Endpoints (Admin Only)
+  // ---------------------------------------------------------------------------
+
+  app.get('/api/employees/invites', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    if (user.role !== 'admin') {
+      return res.status(403).json({ error: 'Administrator authorization required.' });
+    }
+    return res.json({ invites: dbStore.listEmployeeInvites() });
+  });
+
+  app.post('/api/employees/invites', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    if (user.role !== 'admin') {
+      return res.status(403).json({ error: 'Administrator authorization required.' });
+    }
+    try {
+      const id = dbStore.createEmployeeInvite(user, {
+        employeeId: String(req.body?.employeeId ?? ''),
+        employeeName: String(req.body?.employeeName ?? ''),
+        email: String(req.body?.email ?? ''),
+        initialPassword:
+          typeof req.body?.initialPassword === 'string' ? req.body.initialPassword : undefined,
+      });
+      return res.status(201).json({ id });
+    } catch (err) {
+      return handleDomainError(res, err, 'Unable to provision employee.');
+    }
+  });
+
+  app.patch('/api/employees/invites/:id', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    if (user.role !== 'admin') {
+      return res.status(403).json({ error: 'Administrator authorization required.' });
+    }
+    const inviteId = String(req.params.id ?? '').trim();
+    if (!isValidFirestoreId(inviteId)) {
+      return res.status(400).json({ error: 'Invalid employee invite ID.' });
+    }
+    try {
+      dbStore.updateEmployeeProfileAndStatus(user, {
+        inviteId,
+        employeeId: String(req.body?.employeeId ?? ''),
+        employeeName: String(req.body?.employeeName ?? ''),
+        email: String(req.body?.email ?? ''),
+        active: Boolean(req.body?.active),
+        newPassword: typeof req.body?.newPassword === 'string' ? req.body.newPassword : undefined,
+        reasonSummary: String(req.body?.reasonSummary ?? 'Employee profile updated'),
+      });
+      return res.json({ ok: true });
+    } catch (err) {
+      return handleDomainError(res, err, 'Unable to update employee profile.');
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Client Collection Endpoints
+  // ---------------------------------------------------------------------------
+
+  app.get('/api/clients', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    return res.json({ clients: dbStore.listClients(user) });
+  });
+
+  app.post('/api/clients', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    try {
+      const id = dbStore.createClient(user, {
+        ownerUid: String(req.body?.ownerUid ?? ''),
+        ownerEmployeeId: String(req.body?.ownerEmployeeId ?? ''),
+        ownerEmployeeName: String(req.body?.ownerEmployeeName ?? ''),
+        fileDate: String(req.body?.fileDate ?? ''),
+        clientName: String(req.body?.clientName ?? ''),
+        passportNumber: String(req.body?.passportNumber ?? ''),
+        email: String(req.body?.email ?? ''),
+        phoneNumber: String(req.body?.phoneNumber ?? ''),
+        totalCollectionPaisa: Number(req.body?.totalCollectionPaisa ?? -1),
+      });
+      return res.status(201).json({ id });
+    } catch (err) {
+      return handleDomainError(res, err, 'Unable to create client record.');
+    }
+  });
+
+  app.get('/api/clients/:id', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    const clientId = String(req.params.id ?? '').trim();
+    if (!isValidFirestoreId(clientId)) {
+      return res.status(400).json({ error: 'Invalid client ID.' });
+    }
+    try {
+      const client = dbStore.getAuthorizedClient(user, clientId);
+      if (!client) {
+        return res.status(404).json({ error: 'Client record not found.' });
+      }
+      return res.json({ client });
+    } catch (err) {
+      return handleDomainError(res, err, 'Unable to load client record.');
+    }
+  });
+
+  app.patch('/api/clients/:id', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    const clientId = String(req.params.id ?? '').trim();
+    if (!isValidFirestoreId(clientId)) {
+      return res.status(400).json({ error: 'Invalid client ID.' });
+    }
+    try {
+      const reassignRaw = req.body?.reassignOwner;
+      const reassignOwner =
+        reassignRaw &&
+        typeof reassignRaw === 'object' &&
+        typeof reassignRaw.employeeUid === 'string' &&
+        typeof reassignRaw.employeeId === 'string' &&
+        typeof reassignRaw.employeeName === 'string'
+          ? {
+              employeeUid: reassignRaw.employeeUid,
+              employeeId: reassignRaw.employeeId,
+              employeeName: reassignRaw.employeeName,
+            }
+          : undefined;
+
+      dbStore.updateClient(user, clientId, {
+        fileDate: String(req.body?.fileDate ?? ''),
+        clientName: String(req.body?.clientName ?? ''),
+        passportNumber: String(req.body?.passportNumber ?? ''),
+        email: String(req.body?.email ?? ''),
+        phoneNumber: String(req.body?.phoneNumber ?? ''),
+        totalCollectionPaisa: Number(req.body?.totalCollectionPaisa ?? -1),
+        reassignOwner,
+      });
+      return res.json({ ok: true });
+    } catch (err) {
+      return handleDomainError(res, err, 'Unable to update client record.');
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Client Payments & Adjustments Endpoints
+  // ---------------------------------------------------------------------------
+
+  app.get('/api/clients/:id/payments', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    const clientId = String(req.params.id ?? '').trim();
+    if (!isValidFirestoreId(clientId)) {
+      return res.status(400).json({ error: 'Invalid client ID.' });
+    }
+    try {
+      return res.json({ payments: dbStore.listClientPayments(user, clientId) });
+    } catch (err) {
+      return handleDomainError(res, err, 'Unable to load client payments.');
+    }
+  });
+
+  app.post('/api/clients/:id/payments', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    const clientId = String(req.params.id ?? '').trim();
+    if (!isValidFirestoreId(clientId)) {
+      return res.status(400).json({ error: 'Invalid client ID.' });
+    }
+    try {
+      const id = dbStore.addClientPayment(user, clientId, {
+        amountPaisa: Number(req.body?.amountPaisa ?? 0),
+        paymentDate: String(req.body?.paymentDate ?? ''),
+        referenceCode: String(req.body?.referenceCode ?? ''),
+        paymentMethod: req.body?.paymentMethod,
+        accountHolderName:
+          typeof req.body?.accountHolderName === 'string' ? req.body.accountHolderName : '',
+        remarks: String(req.body?.remarks ?? ''),
+      });
+      return res.status(201).json({ id });
+    } catch (err) {
+      return handleDomainError(res, err, 'Unable to record payment.');
+    }
+  });
+
+  app.get('/api/clients/:id/adjustments', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    const clientId = String(req.params.id ?? '').trim();
+    if (!isValidFirestoreId(clientId)) {
+      return res.status(400).json({ error: 'Invalid client ID.' });
+    }
+    try {
+      return res.json({ adjustments: dbStore.listClientAdjustments(user, clientId) });
+    } catch (err) {
+      return handleDomainError(res, err, 'Unable to load adjustments.');
+    }
+  });
+
+  app.post('/api/clients/:id/adjustments', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    if (user.role !== 'admin') {
+      return res.status(403).json({ error: 'Administrator authorization required.' });
+    }
+    const clientId = String(req.params.id ?? '').trim();
+    if (!isValidFirestoreId(clientId)) {
+      return res.status(400).json({ error: 'Invalid client ID.' });
+    }
+    try {
+      const id = dbStore.addAdminAdjustment(user, clientId, {
+        type: req.body?.type,
+        direction: req.body?.direction,
+        amountPaisa: Number(req.body?.amountPaisa ?? 0),
+        referenceCode: String(req.body?.referenceCode ?? ''),
+        reason: String(req.body?.reason ?? ''),
+      });
+      return res.status(201).json({ id });
+    } catch (err) {
+      return handleDomainError(res, err, 'Unable to save adjustment.');
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Client Documents Metadata & Review Endpoints
+  // ---------------------------------------------------------------------------
+
+  app.get('/api/clients/:id/documents', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    const clientId = String(req.params.id ?? '').trim();
+    if (!isValidFirestoreId(clientId)) {
+      return res.status(400).json({ error: 'Invalid client ID.' });
+    }
+    try {
+      return res.json({ documents: dbStore.listClientDocuments(user, clientId) });
+    } catch (err) {
+      return handleDomainError(res, err, 'Unable to load client documents.');
+    }
+  });
+
+  app.post('/api/clients/:id/documents', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    const clientId = String(req.params.id ?? '').trim();
+    const category = String(req.body?.category ?? '').trim();
+    const storagePath = String(req.body?.storagePath ?? '').trim();
+    const displayName = sanitizeDisplayFilename(String(req.body?.displayName ?? 'document'));
+    const contentType = String(req.body?.contentType ?? '').trim();
+    const sizeBytes = Number(req.body?.sizeBytes ?? 0);
+
+    if (!isValidFirestoreId(clientId) || !isAllowedCategory(category)) {
+      return res.status(400).json({ error: 'Invalid client ID or document category.' });
+    }
+    if (!['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(contentType)) {
+      return res.status(400).json({ error: 'Unsupported document content type.' });
+    }
+    if (!Number.isInteger(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_UPLOAD_BYTES) {
+      return res.status(400).json({ error: 'Invalid document size.' });
+    }
+
+    try {
+      const client = dbStore.getAuthorizedClient(user, clientId);
+      if (!client) {
+        return res.status(404).json({ error: 'Client record not found.' });
+      }
+      if (!storagePath.startsWith(`employees/${client.employeeUid}/clients/${client.id}/${category}/`)) {
+        return res.status(403).json({ error: 'Storage path does not match authorized client slot.' });
+      }
+      resolvePrivateStoragePath(PRIVATE_STORAGE_DIR, storagePath);
+
+      const saved = dbStore.saveUploadedClientDocument(user, clientId, {
+        category: category as DocumentCategory,
+        storagePath,
+        displayName,
+        contentType,
+        sizeBytes,
+      });
+      return res.status(201).json(saved);
+    } catch (err) {
+      return handleDomainError(res, err, 'Unable to save document metadata.');
+    }
+  });
+
+  app.patch('/api/clients/:id/documents/:docId/review', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    if (user.role !== 'admin') {
+      return res.status(403).json({ error: 'Administrator authorization required.' });
+    }
+    const clientId = String(req.params.id ?? '').trim();
+    const docId = String(req.params.docId ?? '').trim();
+    const category = String(req.body?.category ?? '').trim();
+    const reviewStatus = String(req.body?.reviewStatus ?? '').trim();
+    const reviewNote = String(req.body?.reviewNote ?? '');
+
+    if (!isValidFirestoreId(clientId) || !isValidFirestoreId(docId) || !isAllowedCategory(category)) {
+      return res.status(400).json({ error: 'Invalid document review reference.' });
+    }
+    if (!['pending', 'verified', 'needs_reupload'].includes(reviewStatus)) {
+      return res.status(400).json({ error: 'Invalid review status.' });
+    }
+
+    try {
+      dbStore.reviewClientDocument(user, clientId, docId, {
+        category: category as DocumentCategory,
+        reviewStatus: reviewStatus as 'pending' | 'verified' | 'needs_reupload',
+        reviewNote,
+      });
+      return res.json({ ok: true });
+    } catch (err) {
+      return handleDomainError(res, err, 'Unable to save document review.');
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Audit Log Endpoints
+  // ---------------------------------------------------------------------------
+
+  app.get('/api/audit-logs', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    if (user.role !== 'admin') {
+      return res.status(403).json({ error: 'Administrator authorization required.' });
+    }
+    const limit = Number(req.query.limit) || 200;
+    return res.json({ logs: dbStore.listAuditLogs(user, limit) });
+  });
+
+  app.post('/api/audit-logs', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    const action = String(req.body?.action ?? '').trim();
+    const targetType = String(req.body?.targetType ?? '').trim();
+    const targetId = String(req.body?.targetId ?? '').trim();
+    const summary = String(req.body?.summary ?? '').trim();
+
+    if (
+      !action ||
+      !targetId ||
+      !summary ||
+      !['auth', 'employee', 'client', 'payment', 'adjustment', 'document', 'report'].includes(
+        targetType,
+      )
+    ) {
+      return res.status(400).json({ error: 'Invalid audit log payload.' });
+    }
+
+    dbStore.writeCustomAuditLog(user, {
+      action,
+      targetType: targetType as 'auth' | 'employee' | 'client' | 'payment' | 'adjustment' | 'document' | 'report',
+      targetId,
+      summary,
+    });
+    return res.status(201).json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Private Binary Document Upload / Download Endpoints (200 MB Chunked & Direct)
+  // ---------------------------------------------------------------------------
+
+  app.post('/api/documents/upload/init', uploadLimiter, async (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
+    try {
       const clientId = String(req.body?.clientId ?? '').trim();
       const category = String(req.body?.category ?? '').trim();
       const fileName = sanitizeDisplayFilename(String(req.body?.fileName ?? 'document'));
@@ -238,7 +709,7 @@ async function startServer() {
         });
       }
 
-      const clientDoc = await fetchAuthorizedClientDoc(clientId, rawToken);
+      const clientDoc = dbStore.getAuthorizedClient(user, clientId);
       if (!clientDoc || typeof clientDoc.employeeUid !== 'string') {
         return res.status(404).json({ error: 'Client record not found.' });
       }
@@ -260,7 +731,7 @@ async function startServer() {
         totalSizeBytes,
         receivedBytes: 0,
         nextChunkIndex: 0,
-        createdByUid: decoded.uid,
+        createdByUid: user.uid,
         createdAtMs: Date.now(),
       };
 
@@ -273,19 +744,10 @@ async function startServer() {
         maxUploadBytes: MAX_UPLOAD_BYTES,
       });
     } catch (err) {
-      const status = (err as { statusCode?: number })?.statusCode === 403 ? 403 : 401;
-      return res.status(status).json({
-        error:
-          status === 403
-            ? 'You do not have permission to upload documents for this client.'
-            : 'Authentication failed or expired. Please sign in again.',
-      });
+      return handleDomainError(res, err, 'Unable to initialize file upload.');
     }
   });
 
-  /**
-   * Append a sequential chunk to an initialized upload session.
-   */
   app.post('/api/documents/upload/chunk', chunkLimiter, (req, res) => {
     chunkUpload.single('chunk')(req, res, async (uploadErr) => {
       const tempChunkPath = req.file?.path;
@@ -297,7 +759,9 @@ async function startServer() {
           return res.status(400).json({ error: 'Invalid upload chunk payload.' });
         }
 
-        const { decoded } = await verifyBearerToken(req.headers.authorization);
+        const user = requireSession(req, res);
+        if (!user) return;
+
         const uploadId = String(req.body?.uploadId ?? req.query.uploadId ?? '').trim();
         const chunkIndexRaw = req.body?.chunkIndex ?? req.query.chunkIndex;
         const chunkIndex = Number(chunkIndexRaw);
@@ -318,11 +782,10 @@ async function startServer() {
         }
 
         const meta = JSON.parse(await fs.promises.readFile(metaPath, 'utf8')) as ChunkSessionMeta;
-        if (meta.createdByUid !== decoded.uid) {
+        if (meta.createdByUid !== user.uid) {
           return res.status(403).json({ error: 'Forbidden upload session access.' });
         }
 
-        // Idempotent retry handling if the mobile network dropped after server already wrote this chunk
         if (chunkIndex < meta.nextChunkIndex) {
           return res.json({
             receivedBytes: meta.receivedBytes,
@@ -351,11 +814,7 @@ async function startServer() {
           receivedBytes: meta.receivedBytes,
           nextChunkIndex: meta.nextChunkIndex,
         });
-      } catch (err) {
-        const message = err instanceof Error ? err.message : '';
-        if (message.includes('Authorization') || message.includes('Bearer') || message.includes('token')) {
-          return res.status(401).json({ error: 'Authentication failed or expired. Please sign in again.' });
-        }
+      } catch {
         return res.status(500).json({ error: 'Failed to process upload chunk.' });
       } finally {
         await removeFileQuietly(tempChunkPath);
@@ -363,14 +822,13 @@ async function startServer() {
     });
   });
 
-  /**
-   * Finalize a chunked upload: verify total bytes, validate header magic bytes, move to private storage.
-   */
   app.post('/api/documents/upload/complete', uploadLimiter, async (req, res) => {
     let metaPath: string | undefined;
     let partPath: string | undefined;
     try {
-      const { decoded } = await verifyBearerToken(req.headers.authorization);
+      const user = requireSession(req, res);
+      if (!user) return;
+
       const uploadId = String(req.body?.uploadId ?? '').trim();
       if (!UUID_REGEX.test(uploadId)) {
         return res.status(400).json({ error: 'Invalid upload session ID.' });
@@ -383,7 +841,7 @@ async function startServer() {
       }
 
       const meta = JSON.parse(await fs.promises.readFile(metaPath, 'utf8')) as ChunkSessionMeta;
-      if (meta.createdByUid !== decoded.uid) {
+      if (meta.createdByUid !== user.uid) {
         return res.status(403).json({ error: 'Forbidden upload session access.' });
       }
 
@@ -416,21 +874,13 @@ async function startServer() {
         contentType: magicResult.detectedMime,
         sizeBytes: stat.size,
       });
-    } catch (err) {
+    } catch {
       await removeFileQuietly(partPath);
       await removeFileQuietly(metaPath);
-      const message = err instanceof Error ? err.message : '';
-      if (message.includes('Authorization') || message.includes('Bearer') || message.includes('token')) {
-        return res.status(401).json({ error: 'Authentication failed or expired. Please sign in again.' });
-      }
       return res.status(500).json({ error: 'Unable to finalize uploaded document.' });
     }
   });
 
-  /**
-   * Private server-side single-request document upload endpoint.
-   * Streams directly to temp storage (constant memory) and supports up to MAX_UPLOAD_MB (200 MB).
-   */
   app.post('/api/documents/upload', uploadLimiter, (req, res) => {
     directUpload.single('file')(req, res, async (uploadErr) => {
       const tempFilePath = req.file?.path;
@@ -444,7 +894,9 @@ async function startServer() {
           return res.status(400).json({ error: 'Invalid upload payload.' });
         }
 
-        const { rawToken } = await verifyBearerToken(req.headers.authorization);
+        const user = requireSession(req, res);
+        if (!user) return;
+
         const clientId = String(req.body?.clientId ?? '').trim();
         const category = String(req.body?.category ?? '').trim();
 
@@ -457,8 +909,7 @@ async function startServer() {
           return res.status(400).json({ error: 'No file uploaded.' });
         }
 
-        // Enforce PostgreSQL RLS record ownership & active account status
-        const clientDoc = await fetchAuthorizedClientDoc(clientId, rawToken);
+        const clientDoc = dbStore.getAuthorizedClient(user, clientId);
         if (!clientDoc || typeof clientDoc.employeeUid !== 'string') {
           return res.status(404).json({ error: 'Client record not found.' });
         }
@@ -468,7 +919,6 @@ async function startServer() {
           return res.status(400).json({ error: 'Client record owner is invalid.' });
         }
 
-        // Validate real binary content (first 64 header bytes) without loading file into RAM
         const magicResult = await inspectMagicBytesFromFile(file.path, file.mimetype);
         if (!magicResult.valid || !magicResult.detectedMime || !magicResult.extension) {
           return res.status(400).json({ error: magicResult.error || 'Invalid file type.' });
@@ -487,24 +937,17 @@ async function startServer() {
           sizeBytes: file.size,
         });
       } catch (err) {
-        const status = (err as { statusCode?: number })?.statusCode === 403 ? 403 : 401;
-        if (status === 403) {
-          return res.status(403).json({ error: 'You do not have permission to upload documents for this client.' });
-        }
-        return res.status(401).json({ error: 'Authentication failed or expired. Please sign in again.' });
+        return handleDomainError(res, err, 'Unable to upload document.');
       } finally {
         await removeFileQuietly(tempFilePath);
       }
     });
   });
 
-  /**
-   * Authorized private document preview & download endpoint.
-   * Never exposes public URLs; enforces ownership via Firestore Rules + token verification on every download.
-   */
-  app.get('/api/documents/download', async (req, res) => {
+  app.get('/api/documents/download', (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
     try {
-      const { rawToken } = await verifyBearerToken(req.headers.authorization);
       const clientId = String(req.query.clientId ?? '').trim();
       const documentId = String(req.query.documentId ?? '').trim();
       const disposition = req.query.disposition === 'attachment' ? 'attachment' : 'inline';
@@ -513,8 +956,7 @@ async function startServer() {
         return res.status(400).json({ error: 'Invalid document reference.' });
       }
 
-      const docRecord = await fetchAuthorizedDocumentRecord(clientId, documentId, rawToken);
-
+      const docRecord = dbStore.getAuthorizedDocumentRecord(user, clientId, documentId);
       if (!docRecord || typeof docRecord.storagePath !== 'string') {
         return res.status(404).json({ error: 'Document not found.' });
       }
@@ -526,11 +968,8 @@ async function startServer() {
         });
       }
 
-      const contentType =
-        typeof docRecord.contentType === 'string' ? docRecord.contentType : 'application/octet-stream';
-      const displayName = sanitizeDisplayFilename(
-        typeof docRecord.displayName === 'string' ? docRecord.displayName : 'document',
-      );
+      const contentType = docRecord.contentType || 'application/octet-stream';
+      const displayName = sanitizeDisplayFilename(docRecord.displayName || 'document');
 
       res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
       res.setHeader('Pragma', 'no-cache');
@@ -546,17 +985,14 @@ async function startServer() {
       });
       stream.pipe(res);
     } catch (err) {
-      const status = (err as { statusCode?: number })?.statusCode === 403 ? 403 : 401;
-      return res.status(status).json({
-        error: status === 403 ? 'Access denied for this document.' : 'Authentication required.',
-      });
+      return handleDomainError(res, err, 'Access denied for this document.');
     }
   });
 
-  // Cleanup old private file after replacement (authorized owner or admin)
   app.post('/api/documents/cleanup-replaced', async (req, res) => {
+    const user = requireSession(req, res);
+    if (!user) return;
     try {
-      const { rawToken } = await verifyBearerToken(req.headers.authorization);
       const clientId = String(req.body?.clientId ?? '').trim();
       const oldStoragePath = String(req.body?.oldStoragePath ?? '').trim();
 
@@ -564,7 +1000,7 @@ async function startServer() {
         return res.status(400).json({ error: 'Invalid cleanup request.' });
       }
 
-      const clientDoc = await fetchAuthorizedClientDoc(clientId, rawToken);
+      const clientDoc = dbStore.getAuthorizedClient(user, clientId);
       if (!clientDoc || typeof clientDoc.employeeUid !== 'string') {
         return res.status(403).json({ error: 'Access denied.' });
       }
@@ -600,7 +1036,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Work Link International Portal listening on port ${PORT}`);
+    console.log(`Work Link International Portal (Node.js Internal SQLite) listening on port ${PORT}`);
   });
 }
 

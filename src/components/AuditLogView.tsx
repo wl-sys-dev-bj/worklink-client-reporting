@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { History, Search } from 'lucide-react';
 import { formatDateTime } from '../lib/domain';
-import type { AuditLogRecord } from '../lib/supabaseApi';
+import type { AuditLogRecord } from '../lib/portalApi';
 
 export function AuditLogView({
   logs,

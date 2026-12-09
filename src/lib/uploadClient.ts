@@ -1,45 +1,12 @@
-import { DOCUMENT_STORAGE_BUCKET, supabase } from './supabase';
 import {
   MAX_DOCUMENT_UPLOAD_BYTES,
   MAX_DOCUMENT_UPLOAD_MB,
-  sanitizeDisplayFilename,
   type AllowedDocumentMimeType,
   type DocumentCategory,
 } from './domain';
 
 const CHUNK_THRESHOLD_BYTES = 2 * 1024 * 1024; // 2 MB
 const DEFAULT_CHUNK_SIZE_BYTES = 2 * 1024 * 1024;
-
-export type DocumentBackendMode = 'server' | 'supabase-storage';
-
-let cachedBackendMode: DocumentBackendMode | null = null;
-
-/**
- * Detects whether the Express private document backend (/api/health) is running.
- * Static deployments (such as Vercel dist/ builds without server.ts) automatically
- * use private Supabase Storage instead of returning a 404.
- */
-export async function detectDocumentBackendMode(): Promise<DocumentBackendMode> {
-  if (cachedBackendMode) return cachedBackendMode;
-  try {
-    const resp = await fetch('/api/health', { cache: 'no-store' });
-    const ct = resp.headers.get('content-type') || '';
-    if (resp.ok && ct.includes('application/json')) {
-      const data = (await resp.json().catch(() => null)) as {
-        ok?: boolean;
-        storageMode?: string;
-      } | null;
-      if (data?.ok && data?.storageMode === 'private-server') {
-        cachedBackendMode = 'server';
-        return 'server';
-      }
-    }
-  } catch {
-    // Fall back to Supabase Storage when /api/health is unreachable
-  }
-  cachedBackendMode = 'supabase-storage';
-  return 'supabase-storage';
-}
 
 export interface UploadedDocumentMeta {
   storagePath: string;
@@ -256,12 +223,6 @@ function uploadDirectXhr(params: {
           reject(new Error(parsed.error || `Upload failed (${xhr.status}).`));
         }
       } catch {
-        if (xhr.status === 404) {
-          const err = new Error('API_UPLOAD_404') as Error & { statusCode?: number };
-          err.statusCode = 404;
-          reject(err);
-          return;
-        }
         reject(new Error(`Server returned an unexpected response (${xhr.status}).`));
       }
     };
@@ -346,11 +307,6 @@ async function uploadChunked(params: {
     uploadId?: string;
     chunkSizeBytes?: number;
   };
-  if (initResp.status === 404) {
-    const err = new Error('API_UPLOAD_404') as Error & { statusCode?: number };
-    err.statusCode = 404;
-    throw err;
-  }
   if (!initResp.ok || !initBody.uploadId) {
     throw new Error(initBody.error || `Unable to start file upload (${initResp.status}).`);
   }
@@ -402,54 +358,8 @@ async function uploadChunked(params: {
   };
 }
 
-async function uploadToSupabaseStorage(params: {
-  clientId: string;
-  clientEmployeeUid: string;
-  category: DocumentCategory;
-  prepared: PreparedUploadFile;
-  onProgress?: (percent: number) => void;
-}): Promise<UploadedDocumentMeta> {
-  const { file, detectedMime, extension } = params.prepared;
-  const objectName = `${crypto.randomUUID()}.${extension}`;
-  const storagePath = `employees/${params.clientEmployeeUid}/clients/${params.clientId}/${params.category}/${objectName}`;
-
-  params.onProgress?.(10);
-
-  const { error } = await supabase.storage
-    .from(DOCUMENT_STORAGE_BUCKET)
-    .upload(storagePath, file, {
-      contentType: detectedMime,
-      upsert: false,
-      cacheControl: '3600',
-    });
-
-  if (error) {
-    const msg = (error.message || '').toLowerCase();
-    if (msg.includes('bucket') && msg.includes('not found')) {
-      throw new Error(
-        `Supabase Storage bucket "${DOCUMENT_STORAGE_BUCKET}" has not been created yet. Run supabase/schema.sql in Supabase Dashboard → SQL Editor.`,
-      );
-    }
-    if (msg.includes('row-level security') || msg.includes('policy') || msg.includes('unauthorized')) {
-      throw new Error(
-        'Supabase Storage policy rejected this upload. Ensure supabase/schema.sql has been executed and you are signed in.',
-      );
-    }
-    throw new Error(error.message || 'Unable to upload document to Supabase Storage.');
-  }
-
-  params.onProgress?.(98);
-  return {
-    storagePath,
-    displayName: sanitizeDisplayFilename(file.name),
-    contentType: detectedMime,
-    sizeBytes: file.size,
-  };
-}
-
 /**
- * Uploads a document privately. Uses Express chunked/direct storage when the Node server is running,
- * and automatically falls back to private Supabase Storage on static deployments (e.g. Vercel).
+ * Uploads a document privately to the Node.js server private volume (direct or 2 MB chunked up to 200 MB).
  */
 export async function uploadPrivateDocumentFile(params: {
   clientId: string;
@@ -460,53 +370,28 @@ export async function uploadPrivateDocumentFile(params: {
   onProgress?: (percent: number) => void;
 }): Promise<UploadedDocumentMeta> {
   const prepared = await prepareFileForUpload(params.rawFile);
-  const mode = await detectDocumentBackendMode();
 
-  if (mode === 'supabase-storage') {
-    return uploadToSupabaseStorage({
-      clientId: params.clientId,
-      clientEmployeeUid: params.clientEmployeeUid,
-      category: params.category,
-      prepared,
-      onProgress: params.onProgress,
-    });
-  }
-
-  try {
-    if (prepared.file.size <= CHUNK_THRESHOLD_BYTES) {
-      return await uploadDirectXhr({
-        clientId: params.clientId,
-        category: params.category,
-        file: prepared.file,
-        token: params.token,
-        onProgress: params.onProgress,
-      });
-    }
-
-    return await uploadChunked({
+  if (prepared.file.size <= CHUNK_THRESHOLD_BYTES) {
+    return uploadDirectXhr({
       clientId: params.clientId,
       category: params.category,
-      prepared,
+      file: prepared.file,
       token: params.token,
       onProgress: params.onProgress,
     });
-  } catch (err) {
-    if ((err as { statusCode?: number })?.statusCode === 404) {
-      cachedBackendMode = 'supabase-storage';
-      return uploadToSupabaseStorage({
-        clientId: params.clientId,
-        clientEmployeeUid: params.clientEmployeeUid,
-        category: params.category,
-        prepared,
-        onProgress: params.onProgress,
-      });
-    }
-    throw err;
   }
+
+  return uploadChunked({
+    clientId: params.clientId,
+    category: params.category,
+    prepared,
+    token: params.token,
+    onProgress: params.onProgress,
+  });
 }
 
 /**
- * Downloads a private document blob from either the Express server or private Supabase Storage.
+ * Downloads a private document blob from the Node.js server.
  */
 export async function downloadPrivateDocumentBlob(params: {
   clientId: string;
@@ -516,56 +401,26 @@ export async function downloadPrivateDocumentBlob(params: {
   disposition: 'inline' | 'attachment';
   token: string;
 }): Promise<Blob> {
-  const mode = await detectDocumentBackendMode();
+  const resp = await fetch(
+    `/api/documents/download?clientId=${encodeURIComponent(
+      params.clientId,
+    )}&documentId=${encodeURIComponent(params.documentId)}&disposition=${params.disposition}`,
+    {
+      headers: { Authorization: `Bearer ${params.token}` },
+      cache: 'no-store',
+    },
+  );
 
-  if (mode === 'server') {
-    const resp = await fetch(
-      `/api/documents/download?clientId=${encodeURIComponent(
-        params.clientId,
-      )}&documentId=${encodeURIComponent(params.documentId)}&disposition=${params.disposition}`,
-      {
-        headers: { Authorization: `Bearer ${params.token}` },
-      },
-    );
-
-    if (resp.ok) {
-      return resp.blob();
-    }
-
-    // If file is missing on server disk (e.g. uploaded from a static deployment), try Supabase Storage
-    if (resp.status === 404 && params.storagePath) {
-      const { data, error } = await supabase.storage
-        .from(DOCUMENT_STORAGE_BUCKET)
-        .download(params.storagePath);
-      if (!error && data) {
-        return data;
-      }
-    }
-
+  if (!resp.ok) {
     const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
     throw new Error(errBody.error || `Unable to access "${params.displayName}".`);
   }
 
-  const { data, error } = await supabase.storage
-    .from(DOCUMENT_STORAGE_BUCKET)
-    .download(params.storagePath);
-
-  if (error || !data) {
-    const msg = (error?.message || '').toLowerCase();
-    if (msg.includes('not found')) {
-      throw new Error('Document file was not found in Supabase Storage.');
-    }
-    if (msg.includes('row-level security') || msg.includes('unauthorized')) {
-      throw new Error('Access denied by Supabase Storage security policy.');
-    }
-    throw new Error(error?.message || `Unable to download "${params.displayName}".`);
-  }
-
-  return data;
+  return resp.blob();
 }
 
 /**
- * Cleans up an old file after slot replacement on whichever backend stores it.
+ * Cleans up an old private file on the Node.js server after slot replacement.
  */
 export async function cleanupReplacedDocumentFile(params: {
   clientId: string;
@@ -573,25 +428,15 @@ export async function cleanupReplacedDocumentFile(params: {
   token: string;
 }): Promise<void> {
   if (!params.oldStoragePath) return;
-  const mode = await detectDocumentBackendMode();
-
-  if (mode === 'server') {
-    await fetch('/api/documents/cleanup-replaced', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${params.token}`,
-      },
-      body: JSON.stringify({
-        clientId: params.clientId,
-        oldStoragePath: params.oldStoragePath,
-      }),
-    }).catch(() => undefined);
-    return;
-  }
-
-  await supabase.storage
-    .from(DOCUMENT_STORAGE_BUCKET)
-    .remove([params.oldStoragePath])
-    .catch(() => undefined);
+  await fetch('/api/documents/cleanup-replaced', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${params.token}`,
+    },
+    body: JSON.stringify({
+      clientId: params.clientId,
+      oldStoragePath: params.oldStoragePath,
+    }),
+  }).catch(() => undefined);
 }

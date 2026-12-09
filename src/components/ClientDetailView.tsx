@@ -16,7 +16,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { getAccessToken } from '../lib/supabase';
+import { getAccessToken } from '../lib/portalApi';
 import {
   calculateClientBalances,
   DOCUMENT_SLOTS,
@@ -51,7 +51,7 @@ import {
   type ClientDocumentRecord,
   type ClientRecord,
   type PaymentRecord,
-} from '../lib/supabaseApi';
+} from '../lib/portalApi';
 import {
   buildClientBundlePdfBytes,
   sortDocumentsForBundle,

@@ -16,7 +16,7 @@ import {
   type PaymentStatus,
   type UserRole,
 } from '../lib/domain';
-import type { ClientRecord, EmployeeInviteRecord } from '../lib/supabaseApi';
+import type { ClientRecord, EmployeeInviteRecord } from '../lib/portalApi';
 
 const PAGE_SIZE = 12;
 

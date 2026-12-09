@@ -34,7 +34,7 @@ import {
   type AuditLogRecord,
   type ClientRecord,
   type EmployeeInviteRecord,
-} from './lib/supabaseApi';
+} from './lib/portalApi';
 
 type NavKey =
   | 'dashboard'
@@ -76,7 +76,7 @@ function PortalShell() {
     if (!authReady || accessStatus !== 'authorized' || !user || !role) return;
     setDataLoading(true);
     try {
-      const clientList = await fetchClients(role, user.id);
+      const clientList = await fetchClients(role, user.uid);
       setClients(clientList);
 
       if (role === 'admin') {

@@ -17,7 +17,7 @@ import type {
   AuditLogRecord,
   ClientRecord,
   EmployeeInviteRecord,
-} from '../lib/supabaseApi';
+} from '../lib/portalApi';
 
 export function DashboardView({
   role,

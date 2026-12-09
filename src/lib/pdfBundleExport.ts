@@ -11,7 +11,7 @@ import {
   type DocumentCategory,
   type DocumentReviewStatus,
 } from './domain';
-import type { ClientDocumentRecord, ClientRecord, PaymentRecord } from './supabaseApi';
+import type { ClientDocumentRecord, ClientRecord, PaymentRecord } from './portalApi';
 import { downloadPrivateDocumentBlob } from './uploadClient';
 
 const SLOT_ORDER: Record<DocumentCategory, number> = {

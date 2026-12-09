@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Download, Eye, EyeOff, FileDown, FileSpreadsheet, FileText, Search } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { getAccessToken } from '../lib/supabase';
+import { getAccessToken } from '../lib/portalApi';
 import {
   calculateClientBalances,
   formatPaisaToNpr,
@@ -19,7 +19,7 @@ import {
   type ClientRecord,
   type EmployeeInviteRecord,
   type PaymentRecord,
-} from '../lib/supabaseApi';
+} from '../lib/portalApi';
 import {
   buildBatchClientsBundlePdfBytes,
   buildClientBundlePdfBytes,

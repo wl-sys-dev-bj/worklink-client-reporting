@@ -5,7 +5,7 @@ import {
   fetchClientPayments,
   type ClientRecord,
   type PaymentRecord,
-} from '../lib/supabaseApi';
+} from '../lib/portalApi';
 
 interface EnrichedPayment extends PaymentRecord {
   clientName: string;

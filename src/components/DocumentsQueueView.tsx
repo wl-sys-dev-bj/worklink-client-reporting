@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { CheckCircle2, FileCheck2, FileWarning } from 'lucide-react';
 import { maskPassportNumber, type UserRole } from '../lib/domain';
-import type { ClientRecord } from '../lib/supabaseApi';
+import type { ClientRecord } from '../lib/portalApi';
 
 export function DocumentsQueueView({
   role,
