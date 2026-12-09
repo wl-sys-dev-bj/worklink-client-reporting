@@ -8,6 +8,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Request, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
+import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import helmet from 'helmet';
 import multer from 'multer';
 import {
@@ -16,16 +18,31 @@ import {
   isValidFirestoreId,
   resolvePrivateStoragePath,
 } from './server/fileSecurity.ts';
-import { PortalSqliteStore, type DbSessionUser } from './server/sqliteDb.ts';
-import { MAX_DOCUMENT_UPLOAD_MB, sanitizeDisplayFilename, type DocumentCategory } from './src/lib/domain.ts';
+import { MAX_DOCUMENT_UPLOAD_MB, sanitizeDisplayFilename } from './src/lib/domain.ts';
 
+interface FirebaseAppletConfig {
+  projectId: string;
+  firestoreDatabaseId?: string;
+}
+
+const firebaseConfigPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+const firebaseConfig = JSON.parse(
+  fs.readFileSync(firebaseConfigPath, 'utf8'),
+) as FirebaseAppletConfig;
+
+const adminApp = getApps().length
+  ? getApp()
+  : initializeApp({ projectId: firebaseConfig.projectId });
+const adminAuth = getAdminAuth(adminApp);
+
+const FIRESTORE_DATABASE_ID = firebaseConfig.firestoreDatabaseId || '(default)';
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_UPLOAD_MB = Math.min(
   MAX_DOCUMENT_UPLOAD_MB,
   Math.max(1, Number(process.env.MAX_UPLOAD_MB) || MAX_DOCUMENT_UPLOAD_MB),
 );
 const MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024;
-const CHUNK_SIZE_BYTES = 2 * 1024 * 1024; // 2 MB chunks (safe across mobile, Node, & proxies)
+const CHUNK_SIZE_BYTES = 2 * 1024 * 1024;
 const MAX_CHUNK_UPLOAD_BYTES = 8 * 1024 * 1024;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -37,8 +54,6 @@ const TMP_UPLOAD_DIR = path.join(PRIVATE_STORAGE_DIR, '.tmp');
 
 fs.mkdirSync(PRIVATE_STORAGE_DIR, { recursive: true, mode: 0o700 });
 fs.mkdirSync(TMP_UPLOAD_DIR, { recursive: true, mode: 0o700 });
-
-const dbStore = new PortalSqliteStore();
 
 interface ChunkSessionMeta {
   uploadId: string;
@@ -52,6 +67,11 @@ interface ChunkSessionMeta {
   nextChunkIndex: number;
   createdByUid: string;
   createdAtMs: number;
+}
+
+interface VerifiedCaller {
+  uid: string;
+  idToken: string;
 }
 
 const directUpload = multer({
@@ -140,43 +160,77 @@ async function cleanupStaleTempFiles(): Promise<void> {
   }
 }
 
-function requireSession(req: Request, res: Response): DbSessionUser | null {
+async function verifyFirebaseCaller(req: Request, res: Response): Promise<VerifiedCaller | null> {
+  const header = req.headers.authorization || '';
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  const idToken = match?.[1]?.trim();
+  if (!idToken) {
+    res.status(401).json({ error: 'Authentication required. Please sign in again.' });
+    return null;
+  }
+
   try {
-    return dbStore.verifyBearerSession(req.headers.authorization);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : '';
-    if (msg.startsWith('DEACTIVATED:')) {
-      res.status(403).json({
-        error: msg.replace(/^DEACTIVATED:\s*/, ''),
-        deactivated: true,
-      });
+    const decoded = await adminAuth.verifyIdToken(idToken);
+    if (!decoded.email_verified) {
+      res.status(403).json({ error: 'Verified email address required.' });
       return null;
     }
-    res.status(401).json({ error: 'Authentication required. Please sign in again.' });
+    return { uid: decoded.uid, idToken };
+  } catch {
+    res.status(401).json({ error: 'Invalid or expired Firebase session. Please sign in again.' });
     return null;
   }
 }
 
-function handleDomainError(res: Response, err: unknown, fallbackMessage: string): Response {
-  const errObj = err as { statusCode?: number; message?: string };
-  if (errObj?.statusCode === 403) {
-    return res.status(403).json({ error: errObj.message || 'Access denied.' });
+interface FirestoreFieldValue {
+  stringValue?: string;
+  integerValue?: string;
+  booleanValue?: boolean;
+  nullValue?: null;
+}
+
+function decodeFirestoreFields(
+  fields: Record<string, FirestoreFieldValue> | undefined,
+): Record<string, string | number | boolean | null> {
+  const out: Record<string, string | number | boolean | null> = {};
+  if (!fields) return out;
+  for (const [key, val] of Object.entries(fields)) {
+    if (typeof val.stringValue === 'string') out[key] = val.stringValue;
+    else if (typeof val.integerValue === 'string') out[key] = Number(val.integerValue);
+    else if (typeof val.booleanValue === 'boolean') out[key] = val.booleanValue;
+    else if ('nullValue' in val) out[key] = null;
   }
-  const msg = errObj?.message || fallbackMessage;
-  if (msg.toLowerCase().includes('not found')) {
-    return res.status(404).json({ error: msg });
+  return out;
+}
+
+/**
+ * Queries Firestore REST API with the caller's verified Firebase ID token so firestore.rules
+ * enforces role and record ownership server-side without needing Admin SDK IAM permissions.
+ */
+async function fetchAuthorizedFirestoreDoc(
+  idToken: string,
+  documentPath: string,
+): Promise<{ status: number; data: Record<string, string | number | boolean | null> | null }> {
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    firebaseConfig.projectId,
+  )}/databases/${encodeURIComponent(FIRESTORE_DATABASE_ID)}/documents/${documentPath}`;
+
+  const resp = await fetch(url, {
+    headers: { Authorization: `Bearer ${idToken}` },
+  });
+
+  if (resp.status === 404) {
+    return { status: 404, data: null };
   }
-  if (msg.toLowerCase().includes('authorization required')) {
-    return res.status(403).json({ error: msg });
+  if (resp.status === 401 || resp.status === 403) {
+    return { status: 403, data: null };
   }
-  if (
-    msg.includes('SQLITE_') ||
-    msg.toLowerCase().includes('syntax error') ||
-    msg.toLowerCase().includes('no such table')
-  ) {
-    return res.status(500).json({ error: fallbackMessage });
+  if (!resp.ok) {
+    return { status: resp.status, data: null };
   }
-  return res.status(400).json({ error: msg });
+
+  const json = (await resp.json()) as { fields?: Record<string, FirestoreFieldValue> };
+  return { status: 200, data: decodeFirestoreFields(json.fields) };
 }
 
 const apiLimiter = rateLimit({
@@ -186,14 +240,6 @@ const apiLimiter = rateLimit({
   legacyHeaders: false,
   skip: (req) => req.path === '/documents/upload/chunk',
   message: { error: 'Too many requests. Please wait a few minutes and try again.' },
-});
-
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 40,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many authentication attempts. Please wait a few minutes and try again.' },
 });
 
 const uploadLimiter = rateLimit({
@@ -236,11 +282,11 @@ async function startServer() {
   app.use(express.json({ limit: '256kb' }));
   app.use('/api', apiLimiter);
 
-  // Health & policy endpoints
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
-      database: 'node:sqlite',
+      database: 'firebase-firestore',
+      projectId: firebaseConfig.projectId,
       maxUploadMb: MAX_UPLOAD_MB,
       maxUploadBytes: MAX_UPLOAD_BYTES,
       chunkSizeBytes: CHUNK_SIZE_BYTES,
@@ -248,9 +294,9 @@ async function startServer() {
     });
   });
 
-  app.get('/api/config/upload-policy', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
+  app.get('/api/config/upload-policy', async (req, res) => {
+    const caller = await verifyFirebaseCaller(req, res);
+    if (!caller) return;
     res.json({
       maxUploadMb: MAX_UPLOAD_MB,
       maxUploadBytes: MAX_UPLOAD_BYTES,
@@ -260,440 +306,12 @@ async function startServer() {
   });
 
   // ---------------------------------------------------------------------------
-  // Authentication Endpoints (Node.js Internal SQLite + scrypt + Bearer Sessions)
-  // ---------------------------------------------------------------------------
-
-  app.get('/api/auth/bootstrap-status', (_req, res) => {
-    res.json(dbStore.getAuthBootstrapStatus());
-  });
-
-  app.post('/api/auth/setup-admin', authLimiter, (req, res) => {
-    try {
-      const email = String(req.body?.email ?? '');
-      const password = String(req.body?.password ?? '');
-      const result = dbStore.setupInitialAdmin(email, password);
-      return res.status(201).json(result);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to configure initial administrator.';
-      return res.status(400).json({ error: msg });
-    }
-  });
-
-  app.post('/api/auth/activate-employee', authLimiter, (req, res) => {
-    try {
-      const email = String(req.body?.email ?? '');
-      const password = String(req.body?.password ?? '');
-      const result = dbStore.activateProvisionedEmployee(email, password);
-      return res.status(201).json(result);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to activate employee account.';
-      if (msg.toLowerCase().includes('deactivated')) {
-        return res.status(403).json({ error: msg, deactivated: true });
-      }
-      return res.status(400).json({ error: msg });
-    }
-  });
-
-  app.post('/api/auth/login', authLimiter, (req, res) => {
-    try {
-      const email = String(req.body?.email ?? '');
-      const password = String(req.body?.password ?? '');
-      const result = dbStore.loginWithEmailPassword(email, password);
-      return res.json(result);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.startsWith('DEACTIVATED:')) {
-        return res.status(403).json({
-          error: msg.replace(/^DEACTIVATED:\s*/, ''),
-          deactivated: true,
-        });
-      }
-      return res.status(401).json({ error: 'Invalid email or password.' });
-    }
-  });
-
-  app.get('/api/auth/me', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
-    return res.json({ user });
-  });
-
-  app.post('/api/auth/logout', (req, res) => {
-    let user: DbSessionUser | null = null;
-    try {
-      user = dbStore.verifyBearerSession(req.headers.authorization);
-    } catch {
-      user = null;
-    }
-    dbStore.revokeSession(req.headers.authorization, user);
-    return res.json({ ok: true });
-  });
-
-  // ---------------------------------------------------------------------------
-  // Employee Directory Endpoints (Admin Only)
-  // ---------------------------------------------------------------------------
-
-  app.get('/api/employees/invites', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
-    if (user.role !== 'admin') {
-      return res.status(403).json({ error: 'Administrator authorization required.' });
-    }
-    return res.json({ invites: dbStore.listEmployeeInvites() });
-  });
-
-  app.post('/api/employees/invites', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
-    if (user.role !== 'admin') {
-      return res.status(403).json({ error: 'Administrator authorization required.' });
-    }
-    try {
-      const id = dbStore.createEmployeeInvite(user, {
-        employeeId: String(req.body?.employeeId ?? ''),
-        employeeName: String(req.body?.employeeName ?? ''),
-        email: String(req.body?.email ?? ''),
-        initialPassword:
-          typeof req.body?.initialPassword === 'string' ? req.body.initialPassword : undefined,
-      });
-      return res.status(201).json({ id });
-    } catch (err) {
-      return handleDomainError(res, err, 'Unable to provision employee.');
-    }
-  });
-
-  app.patch('/api/employees/invites/:id', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
-    if (user.role !== 'admin') {
-      return res.status(403).json({ error: 'Administrator authorization required.' });
-    }
-    const inviteId = String(req.params.id ?? '').trim();
-    if (!isValidFirestoreId(inviteId)) {
-      return res.status(400).json({ error: 'Invalid employee invite ID.' });
-    }
-    try {
-      dbStore.updateEmployeeProfileAndStatus(user, {
-        inviteId,
-        employeeId: String(req.body?.employeeId ?? ''),
-        employeeName: String(req.body?.employeeName ?? ''),
-        email: String(req.body?.email ?? ''),
-        active: Boolean(req.body?.active),
-        newPassword: typeof req.body?.newPassword === 'string' ? req.body.newPassword : undefined,
-        reasonSummary: String(req.body?.reasonSummary ?? 'Employee profile updated'),
-      });
-      return res.json({ ok: true });
-    } catch (err) {
-      return handleDomainError(res, err, 'Unable to update employee profile.');
-    }
-  });
-
-  // ---------------------------------------------------------------------------
-  // Client Collection Endpoints
-  // ---------------------------------------------------------------------------
-
-  app.get('/api/clients', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
-    return res.json({ clients: dbStore.listClients(user) });
-  });
-
-  app.post('/api/clients', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
-    try {
-      const id = dbStore.createClient(user, {
-        ownerUid: String(req.body?.ownerUid ?? ''),
-        ownerEmployeeId: String(req.body?.ownerEmployeeId ?? ''),
-        ownerEmployeeName: String(req.body?.ownerEmployeeName ?? ''),
-        fileDate: String(req.body?.fileDate ?? ''),
-        clientName: String(req.body?.clientName ?? ''),
-        passportNumber: String(req.body?.passportNumber ?? ''),
-        email: String(req.body?.email ?? ''),
-        phoneNumber: String(req.body?.phoneNumber ?? ''),
-        totalCollectionPaisa: Number(req.body?.totalCollectionPaisa ?? -1),
-      });
-      return res.status(201).json({ id });
-    } catch (err) {
-      return handleDomainError(res, err, 'Unable to create client record.');
-    }
-  });
-
-  app.get('/api/clients/:id', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
-    const clientId = String(req.params.id ?? '').trim();
-    if (!isValidFirestoreId(clientId)) {
-      return res.status(400).json({ error: 'Invalid client ID.' });
-    }
-    try {
-      const client = dbStore.getAuthorizedClient(user, clientId);
-      if (!client) {
-        return res.status(404).json({ error: 'Client record not found.' });
-      }
-      return res.json({ client });
-    } catch (err) {
-      return handleDomainError(res, err, 'Unable to load client record.');
-    }
-  });
-
-  app.patch('/api/clients/:id', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
-    const clientId = String(req.params.id ?? '').trim();
-    if (!isValidFirestoreId(clientId)) {
-      return res.status(400).json({ error: 'Invalid client ID.' });
-    }
-    try {
-      const reassignRaw = req.body?.reassignOwner;
-      const reassignOwner =
-        reassignRaw &&
-        typeof reassignRaw === 'object' &&
-        typeof reassignRaw.employeeUid === 'string' &&
-        typeof reassignRaw.employeeId === 'string' &&
-        typeof reassignRaw.employeeName === 'string'
-          ? {
-              employeeUid: reassignRaw.employeeUid,
-              employeeId: reassignRaw.employeeId,
-              employeeName: reassignRaw.employeeName,
-            }
-          : undefined;
-
-      dbStore.updateClient(user, clientId, {
-        fileDate: String(req.body?.fileDate ?? ''),
-        clientName: String(req.body?.clientName ?? ''),
-        passportNumber: String(req.body?.passportNumber ?? ''),
-        email: String(req.body?.email ?? ''),
-        phoneNumber: String(req.body?.phoneNumber ?? ''),
-        totalCollectionPaisa: Number(req.body?.totalCollectionPaisa ?? -1),
-        reassignOwner,
-      });
-      return res.json({ ok: true });
-    } catch (err) {
-      return handleDomainError(res, err, 'Unable to update client record.');
-    }
-  });
-
-  // ---------------------------------------------------------------------------
-  // Client Payments & Adjustments Endpoints
-  // ---------------------------------------------------------------------------
-
-  app.get('/api/clients/:id/payments', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
-    const clientId = String(req.params.id ?? '').trim();
-    if (!isValidFirestoreId(clientId)) {
-      return res.status(400).json({ error: 'Invalid client ID.' });
-    }
-    try {
-      return res.json({ payments: dbStore.listClientPayments(user, clientId) });
-    } catch (err) {
-      return handleDomainError(res, err, 'Unable to load client payments.');
-    }
-  });
-
-  app.post('/api/clients/:id/payments', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
-    const clientId = String(req.params.id ?? '').trim();
-    if (!isValidFirestoreId(clientId)) {
-      return res.status(400).json({ error: 'Invalid client ID.' });
-    }
-    try {
-      const id = dbStore.addClientPayment(user, clientId, {
-        amountPaisa: Number(req.body?.amountPaisa ?? 0),
-        paymentDate: String(req.body?.paymentDate ?? ''),
-        referenceCode: String(req.body?.referenceCode ?? ''),
-        paymentMethod: req.body?.paymentMethod,
-        accountHolderName:
-          typeof req.body?.accountHolderName === 'string' ? req.body.accountHolderName : '',
-        remarks: String(req.body?.remarks ?? ''),
-      });
-      return res.status(201).json({ id });
-    } catch (err) {
-      return handleDomainError(res, err, 'Unable to record payment.');
-    }
-  });
-
-  app.get('/api/clients/:id/adjustments', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
-    const clientId = String(req.params.id ?? '').trim();
-    if (!isValidFirestoreId(clientId)) {
-      return res.status(400).json({ error: 'Invalid client ID.' });
-    }
-    try {
-      return res.json({ adjustments: dbStore.listClientAdjustments(user, clientId) });
-    } catch (err) {
-      return handleDomainError(res, err, 'Unable to load adjustments.');
-    }
-  });
-
-  app.post('/api/clients/:id/adjustments', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
-    if (user.role !== 'admin') {
-      return res.status(403).json({ error: 'Administrator authorization required.' });
-    }
-    const clientId = String(req.params.id ?? '').trim();
-    if (!isValidFirestoreId(clientId)) {
-      return res.status(400).json({ error: 'Invalid client ID.' });
-    }
-    try {
-      const id = dbStore.addAdminAdjustment(user, clientId, {
-        type: req.body?.type,
-        direction: req.body?.direction,
-        amountPaisa: Number(req.body?.amountPaisa ?? 0),
-        referenceCode: String(req.body?.referenceCode ?? ''),
-        reason: String(req.body?.reason ?? ''),
-      });
-      return res.status(201).json({ id });
-    } catch (err) {
-      return handleDomainError(res, err, 'Unable to save adjustment.');
-    }
-  });
-
-  // ---------------------------------------------------------------------------
-  // Client Documents Metadata & Review Endpoints
-  // ---------------------------------------------------------------------------
-
-  app.get('/api/clients/:id/documents', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
-    const clientId = String(req.params.id ?? '').trim();
-    if (!isValidFirestoreId(clientId)) {
-      return res.status(400).json({ error: 'Invalid client ID.' });
-    }
-    try {
-      return res.json({ documents: dbStore.listClientDocuments(user, clientId) });
-    } catch (err) {
-      return handleDomainError(res, err, 'Unable to load client documents.');
-    }
-  });
-
-  app.post('/api/clients/:id/documents', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
-    const clientId = String(req.params.id ?? '').trim();
-    const category = String(req.body?.category ?? '').trim();
-    const storagePath = String(req.body?.storagePath ?? '').trim();
-    const displayName = sanitizeDisplayFilename(String(req.body?.displayName ?? 'document'));
-    const contentType = String(req.body?.contentType ?? '').trim();
-    const sizeBytes = Number(req.body?.sizeBytes ?? 0);
-
-    if (!isValidFirestoreId(clientId) || !isAllowedCategory(category)) {
-      return res.status(400).json({ error: 'Invalid client ID or document category.' });
-    }
-    if (!['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(contentType)) {
-      return res.status(400).json({ error: 'Unsupported document content type.' });
-    }
-    if (!Number.isInteger(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_UPLOAD_BYTES) {
-      return res.status(400).json({ error: 'Invalid document size.' });
-    }
-
-    try {
-      const client = dbStore.getAuthorizedClient(user, clientId);
-      if (!client) {
-        return res.status(404).json({ error: 'Client record not found.' });
-      }
-      if (!storagePath.startsWith(`employees/${client.employeeUid}/clients/${client.id}/${category}/`)) {
-        return res.status(403).json({ error: 'Storage path does not match authorized client slot.' });
-      }
-      resolvePrivateStoragePath(PRIVATE_STORAGE_DIR, storagePath);
-
-      const saved = dbStore.saveUploadedClientDocument(user, clientId, {
-        category: category as DocumentCategory,
-        storagePath,
-        displayName,
-        contentType,
-        sizeBytes,
-      });
-      return res.status(201).json(saved);
-    } catch (err) {
-      return handleDomainError(res, err, 'Unable to save document metadata.');
-    }
-  });
-
-  app.patch('/api/clients/:id/documents/:docId/review', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
-    if (user.role !== 'admin') {
-      return res.status(403).json({ error: 'Administrator authorization required.' });
-    }
-    const clientId = String(req.params.id ?? '').trim();
-    const docId = String(req.params.docId ?? '').trim();
-    const category = String(req.body?.category ?? '').trim();
-    const reviewStatus = String(req.body?.reviewStatus ?? '').trim();
-    const reviewNote = String(req.body?.reviewNote ?? '');
-
-    if (!isValidFirestoreId(clientId) || !isValidFirestoreId(docId) || !isAllowedCategory(category)) {
-      return res.status(400).json({ error: 'Invalid document review reference.' });
-    }
-    if (!['pending', 'verified', 'needs_reupload'].includes(reviewStatus)) {
-      return res.status(400).json({ error: 'Invalid review status.' });
-    }
-
-    try {
-      dbStore.reviewClientDocument(user, clientId, docId, {
-        category: category as DocumentCategory,
-        reviewStatus: reviewStatus as 'pending' | 'verified' | 'needs_reupload',
-        reviewNote,
-      });
-      return res.json({ ok: true });
-    } catch (err) {
-      return handleDomainError(res, err, 'Unable to save document review.');
-    }
-  });
-
-  // ---------------------------------------------------------------------------
-  // Audit Log Endpoints
-  // ---------------------------------------------------------------------------
-
-  app.get('/api/audit-logs', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
-    if (user.role !== 'admin') {
-      return res.status(403).json({ error: 'Administrator authorization required.' });
-    }
-    const limit = Number(req.query.limit) || 200;
-    return res.json({ logs: dbStore.listAuditLogs(user, limit) });
-  });
-
-  app.post('/api/audit-logs', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
-    const action = String(req.body?.action ?? '').trim();
-    const targetType = String(req.body?.targetType ?? '').trim();
-    const targetId = String(req.body?.targetId ?? '').trim();
-    const summary = String(req.body?.summary ?? '').trim();
-
-    if (
-      !action ||
-      !targetId ||
-      !summary ||
-      !['auth', 'employee', 'client', 'payment', 'adjustment', 'document', 'report'].includes(
-        targetType,
-      )
-    ) {
-      return res.status(400).json({ error: 'Invalid audit log payload.' });
-    }
-
-    dbStore.writeCustomAuditLog(user, {
-      action,
-      targetType: targetType as 'auth' | 'employee' | 'client' | 'payment' | 'adjustment' | 'document' | 'report',
-      targetId,
-      summary,
-    });
-    return res.status(201).json({ ok: true });
-  });
-
-  // ---------------------------------------------------------------------------
   // Private Binary Document Upload / Download Endpoints (200 MB Chunked & Direct)
   // ---------------------------------------------------------------------------
 
   app.post('/api/documents/upload/init', uploadLimiter, async (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
+    const caller = await verifyFirebaseCaller(req, res);
+    if (!caller) return;
     try {
       const clientId = String(req.body?.clientId ?? '').trim();
       const category = String(req.body?.category ?? '').trim();
@@ -713,11 +331,14 @@ async function startServer() {
         });
       }
 
-      const clientDoc = dbStore.getAuthorizedClient(user, clientId);
-      if (!clientDoc || typeof clientDoc.employeeUid !== 'string') {
+      const clientRes = await fetchAuthorizedFirestoreDoc(caller.idToken, `clients/${clientId}`);
+      if (clientRes.status === 403) {
+        return res.status(403).json({ error: 'Access denied for this client record.' });
+      }
+      if (!clientRes.data || typeof clientRes.data.employeeUid !== 'string') {
         return res.status(404).json({ error: 'Client record not found.' });
       }
-      if (!isValidFirestoreId(clientDoc.employeeUid)) {
+      if (!isValidFirestoreId(clientRes.data.employeeUid)) {
         return res.status(400).json({ error: 'Client record owner is invalid.' });
       }
 
@@ -728,14 +349,14 @@ async function startServer() {
       const session: ChunkSessionMeta = {
         uploadId,
         clientId,
-        clientEmployeeUid: clientDoc.employeeUid,
+        clientEmployeeUid: clientRes.data.employeeUid,
         category,
         displayName: fileName,
         claimedMime,
         totalSizeBytes,
         receivedBytes: 0,
         nextChunkIndex: 0,
-        createdByUid: user.uid,
+        createdByUid: caller.uid,
         createdAtMs: Date.now(),
       };
 
@@ -747,8 +368,8 @@ async function startServer() {
         chunkSizeBytes: CHUNK_SIZE_BYTES,
         maxUploadBytes: MAX_UPLOAD_BYTES,
       });
-    } catch (err) {
-      return handleDomainError(res, err, 'Unable to initialize file upload.');
+    } catch {
+      return res.status(500).json({ error: 'Unable to initialize file upload.' });
     }
   });
 
@@ -763,8 +384,8 @@ async function startServer() {
           return res.status(400).json({ error: 'Invalid upload chunk payload.' });
         }
 
-        const user = requireSession(req, res);
-        if (!user) return;
+        const caller = await verifyFirebaseCaller(req, res);
+        if (!caller) return;
 
         const uploadId = String(req.body?.uploadId ?? req.query.uploadId ?? '').trim();
         const chunkIndexRaw = req.body?.chunkIndex ?? req.query.chunkIndex;
@@ -786,7 +407,7 @@ async function startServer() {
         }
 
         const meta = JSON.parse(await fs.promises.readFile(metaPath, 'utf8')) as ChunkSessionMeta;
-        if (meta.createdByUid !== user.uid) {
+        if (meta.createdByUid !== caller.uid) {
           return res.status(403).json({ error: 'Forbidden upload session access.' });
         }
 
@@ -830,8 +451,8 @@ async function startServer() {
     let metaPath: string | undefined;
     let partPath: string | undefined;
     try {
-      const user = requireSession(req, res);
-      if (!user) return;
+      const caller = await verifyFirebaseCaller(req, res);
+      if (!caller) return;
 
       const uploadId = String(req.body?.uploadId ?? '').trim();
       if (!UUID_REGEX.test(uploadId)) {
@@ -845,7 +466,7 @@ async function startServer() {
       }
 
       const meta = JSON.parse(await fs.promises.readFile(metaPath, 'utf8')) as ChunkSessionMeta;
-      if (meta.createdByUid !== user.uid) {
+      if (meta.createdByUid !== caller.uid) {
         return res.status(403).json({ error: 'Forbidden upload session access.' });
       }
 
@@ -898,8 +519,8 @@ async function startServer() {
           return res.status(400).json({ error: 'Invalid upload payload.' });
         }
 
-        const user = requireSession(req, res);
-        if (!user) return;
+        const caller = await verifyFirebaseCaller(req, res);
+        if (!caller) return;
 
         const clientId = String(req.body?.clientId ?? '').trim();
         const category = String(req.body?.category ?? '').trim();
@@ -913,12 +534,15 @@ async function startServer() {
           return res.status(400).json({ error: 'No file uploaded.' });
         }
 
-        const clientDoc = dbStore.getAuthorizedClient(user, clientId);
-        if (!clientDoc || typeof clientDoc.employeeUid !== 'string') {
+        const clientRes = await fetchAuthorizedFirestoreDoc(caller.idToken, `clients/${clientId}`);
+        if (clientRes.status === 403) {
+          return res.status(403).json({ error: 'Access denied for this client record.' });
+        }
+        if (!clientRes.data || typeof clientRes.data.employeeUid !== 'string') {
           return res.status(404).json({ error: 'Client record not found.' });
         }
 
-        const clientEmployeeUid = clientDoc.employeeUid;
+        const clientEmployeeUid = clientRes.data.employeeUid;
         if (!isValidFirestoreId(clientEmployeeUid)) {
           return res.status(400).json({ error: 'Client record owner is invalid.' });
         }
@@ -940,17 +564,17 @@ async function startServer() {
           contentType: magicResult.detectedMime,
           sizeBytes: file.size,
         });
-      } catch (err) {
-        return handleDomainError(res, err, 'Unable to upload document.');
+      } catch {
+        return res.status(500).json({ error: 'Unable to upload document.' });
       } finally {
         await removeFileQuietly(tempFilePath);
       }
     });
   });
 
-  app.get('/api/documents/download', (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
+  app.get('/api/documents/download', async (req, res) => {
+    const caller = await verifyFirebaseCaller(req, res);
+    if (!caller) return;
     try {
       const clientId = String(req.query.clientId ?? '').trim();
       const documentId = String(req.query.documentId ?? '').trim();
@@ -960,20 +584,31 @@ async function startServer() {
         return res.status(400).json({ error: 'Invalid document reference.' });
       }
 
-      const docRecord = dbStore.getAuthorizedDocumentRecord(user, clientId, documentId);
-      if (!docRecord || typeof docRecord.storagePath !== 'string') {
+      const docRes = await fetchAuthorizedFirestoreDoc(
+        caller.idToken,
+        `clients/${clientId}/documents/${documentId}`,
+      );
+      if (docRes.status === 403) {
+        return res.status(403).json({ error: 'Access denied for this document.' });
+      }
+      if (!docRes.data || typeof docRes.data.storagePath !== 'string') {
         return res.status(404).json({ error: 'Document not found.' });
       }
 
-      const resolvedPath = resolvePrivateStoragePath(PRIVATE_STORAGE_DIR, docRecord.storagePath);
+      const resolvedPath = resolvePrivateStoragePath(PRIVATE_STORAGE_DIR, docRes.data.storagePath);
       if (!fs.existsSync(resolvedPath)) {
         return res.status(404).json({
           error: 'Document file is unavailable on this server storage volume.',
         });
       }
 
-      const contentType = docRecord.contentType || 'application/octet-stream';
-      const displayName = sanitizeDisplayFilename(docRecord.displayName || 'document');
+      const contentType =
+        typeof docRes.data.contentType === 'string'
+          ? docRes.data.contentType
+          : 'application/octet-stream';
+      const displayName = sanitizeDisplayFilename(
+        typeof docRes.data.displayName === 'string' ? docRes.data.displayName : 'document',
+      );
 
       res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
       res.setHeader('Pragma', 'no-cache');
@@ -988,14 +623,14 @@ async function startServer() {
         }
       });
       stream.pipe(res);
-    } catch (err) {
-      return handleDomainError(res, err, 'Access denied for this document.');
+    } catch {
+      return res.status(403).json({ error: 'Access denied for this document.' });
     }
   });
 
   app.post('/api/documents/cleanup-replaced', async (req, res) => {
-    const user = requireSession(req, res);
-    if (!user) return;
+    const caller = await verifyFirebaseCaller(req, res);
+    if (!caller) return;
     try {
       const clientId = String(req.body?.clientId ?? '').trim();
       const oldStoragePath = String(req.body?.oldStoragePath ?? '').trim();
@@ -1004,12 +639,12 @@ async function startServer() {
         return res.status(400).json({ error: 'Invalid cleanup request.' });
       }
 
-      const clientDoc = dbStore.getAuthorizedClient(user, clientId);
-      if (!clientDoc || typeof clientDoc.employeeUid !== 'string') {
+      const clientRes = await fetchAuthorizedFirestoreDoc(caller.idToken, `clients/${clientId}`);
+      if (clientRes.status === 403 || !clientRes.data || typeof clientRes.data.employeeUid !== 'string') {
         return res.status(403).json({ error: 'Access denied.' });
       }
 
-      if (!oldStoragePath.startsWith(`employees/${clientDoc.employeeUid}/clients/${clientId}/`)) {
+      if (!oldStoragePath.startsWith(`employees/${clientRes.data.employeeUid}/clients/${clientId}/`)) {
         return res.status(403).json({ error: 'Storage path does not belong to this client.' });
       }
 
@@ -1023,10 +658,12 @@ async function startServer() {
     }
   });
 
-  // Mount Vite in dev or serve built assets in production / npm start
+  // Mount Vite in dev or serve built assets in production / npm start / npm preview
   const distDir = path.resolve(process.cwd(), 'dist');
   const serveBuiltDist =
-    (process.env.NODE_ENV === 'production' || process.env.npm_lifecycle_event === 'start') &&
+    (process.env.NODE_ENV === 'production' ||
+      process.env.npm_lifecycle_event === 'start' ||
+      process.env.npm_lifecycle_event === 'preview') &&
     fs.existsSync(path.join(distDir, 'index.html'));
 
   if (!serveBuiltDist) {
@@ -1044,7 +681,9 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Work Link International Portal (Node.js Internal SQLite) listening on port ${PORT}`);
+    console.log(
+      `Work Link International Portal (Firebase Auth + Firestore + Private Document Server) listening on port ${PORT}`,
+    );
   });
 }
 

@@ -1,9 +1,11 @@
+import { deleteObject, getBlob, ref, uploadBytesResumable } from 'firebase/storage';
 import {
   MAX_DOCUMENT_UPLOAD_BYTES,
   MAX_DOCUMENT_UPLOAD_MB,
   type AllowedDocumentMimeType,
   type DocumentCategory,
 } from './domain';
+import { storage } from './firebase';
 
 const CHUNK_THRESHOLD_BYTES = 2 * 1024 * 1024; // 2 MB
 const DEFAULT_CHUNK_SIZE_BYTES = 2 * 1024 * 1024;
@@ -124,11 +126,6 @@ async function convertBrowserImageToJpeg(file: File): Promise<File> {
   }
 }
 
-/**
- * Validates and prepares mobile/desktop files for upload.
- * Inspects actual header bytes so Android/iOS files with empty or alias MIME types work reliably,
- * and converts supported phone image formats (e.g. HEIC on iOS Safari, BMP, GIF) to JPEG automatically.
- */
 export async function prepareFileForUpload(file: File): Promise<PreparedUploadFile> {
   if (!file || file.size <= 0) {
     throw new Error(`${file?.name || 'Selected file'} is empty (0 bytes).`);
@@ -182,6 +179,13 @@ export async function prepareFileForUpload(file: File): Promise<PreparedUploadFi
   );
 }
 
+class ServerUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ServerUnavailableError';
+  }
+}
+
 function uploadDirectXhr(params: {
   clientId: string;
   category: DocumentCategory;
@@ -207,6 +211,10 @@ function uploadDirectXhr(params: {
     };
 
     xhr.onload = () => {
+      if (xhr.status === 404 || xhr.responseText.trim().startsWith('<')) {
+        reject(new ServerUnavailableError('Private document upload server endpoint not found.'));
+        return;
+      }
       try {
         const parsed = JSON.parse(xhr.responseText || '{}') as Partial<UploadedDocumentMeta> & {
           error?: string;
@@ -227,7 +235,7 @@ function uploadDirectXhr(params: {
       }
     };
 
-    xhr.onerror = () => reject(new Error('Network error while uploading file. Please try again.'));
+    xhr.onerror = () => reject(new ServerUnavailableError('Private server unreachable.'));
     xhr.ontimeout = () => reject(new Error('Upload timed out. Check your connection and try again.'));
     xhr.send(formData);
   });
@@ -302,6 +310,15 @@ async function uploadChunked(params: {
     }),
   });
 
+  if (initResp.status === 404) {
+    throw new ServerUnavailableError('Private chunked upload endpoint not found.');
+  }
+
+  const contentType = initResp.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    throw new ServerUnavailableError('Private upload API returned HTML instead of JSON.');
+  }
+
   const initBody = (await initResp.json().catch(() => ({}))) as {
     error?: string;
     uploadId?: string;
@@ -358,8 +375,55 @@ async function uploadChunked(params: {
   };
 }
 
+async function uploadToFirebaseStorage(params: {
+  clientId: string;
+  clientEmployeeUid: string;
+  category: DocumentCategory;
+  prepared: PreparedUploadFile;
+  onProgress?: (percent: number) => void;
+}): Promise<UploadedDocumentMeta> {
+  const objectName = `${crypto.randomUUID()}.${params.prepared.extension}`;
+  const storagePath = `employees/${params.clientEmployeeUid}/clients/${params.clientId}/${params.category}/${objectName}`;
+  const storageRef = ref(storage, storagePath);
+
+  await new Promise<void>((resolve, reject) => {
+    const task = uploadBytesResumable(storageRef, params.prepared.file, {
+      contentType: params.prepared.detectedMime,
+    });
+
+    task.on(
+      'state_changed',
+      (snap) => {
+        if (snap.totalBytes > 0) {
+          const pct = Math.min(96, Math.max(5, Math.round((snap.bytesTransferred / snap.totalBytes) * 95)));
+          params.onProgress?.(pct);
+        }
+      },
+      (err) => {
+        reject(
+          new Error(
+            err instanceof Error
+              ? err.message
+              : 'Unable to upload file to Firebase Storage. Verify storage.rules and Firebase Storage bucket setup.',
+          ),
+        );
+      },
+      () => resolve(),
+    );
+  });
+
+  params.onProgress?.(99);
+  return {
+    storagePath,
+    displayName: params.prepared.file.name,
+    contentType: params.prepared.detectedMime,
+    sizeBytes: params.prepared.file.size,
+  };
+}
+
 /**
- * Uploads a document privately to the Node.js server private volume (direct or 2 MB chunked up to 200 MB).
+ * Uploads a document privately via the Node.js server when available (up to 200 MB),
+ * falling back to Firebase Storage (storage.rules) when deployed on static hosting.
  */
 export async function uploadPrivateDocumentFile(params: {
   clientId: string;
@@ -371,27 +435,40 @@ export async function uploadPrivateDocumentFile(params: {
 }): Promise<UploadedDocumentMeta> {
   const prepared = await prepareFileForUpload(params.rawFile);
 
-  if (prepared.file.size <= CHUNK_THRESHOLD_BYTES) {
-    return uploadDirectXhr({
+  try {
+    if (prepared.file.size <= CHUNK_THRESHOLD_BYTES) {
+      return await uploadDirectXhr({
+        clientId: params.clientId,
+        category: params.category,
+        file: prepared.file,
+        token: params.token,
+        onProgress: params.onProgress,
+      });
+    }
+
+    return await uploadChunked({
       clientId: params.clientId,
       category: params.category,
-      file: prepared.file,
+      prepared,
       token: params.token,
       onProgress: params.onProgress,
     });
+  } catch (err) {
+    if (err instanceof ServerUnavailableError) {
+      return uploadToFirebaseStorage({
+        clientId: params.clientId,
+        clientEmployeeUid: params.clientEmployeeUid,
+        category: params.category,
+        prepared,
+        onProgress: params.onProgress,
+      });
+    }
+    throw err;
   }
-
-  return uploadChunked({
-    clientId: params.clientId,
-    category: params.category,
-    prepared,
-    token: params.token,
-    onProgress: params.onProgress,
-  });
 }
 
 /**
- * Downloads a private document blob from the Node.js server.
+ * Downloads a private document blob from the Node.js private server or Firebase Storage.
  */
 export async function downloadPrivateDocumentBlob(params: {
   clientId: string;
@@ -409,18 +486,27 @@ export async function downloadPrivateDocumentBlob(params: {
       headers: { Authorization: `Bearer ${params.token}` },
       cache: 'no-store',
     },
-  );
+  ).catch(() => null);
 
-  if (!resp.ok) {
-    const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || `Unable to access "${params.displayName}".`);
+  if (resp && resp.ok) {
+    return resp.blob();
   }
 
-  return resp.blob();
+  // Fallback to Firebase Storage if file was uploaded there or static host has no /api/documents
+  if (!resp || resp.status === 404) {
+    try {
+      return await getBlob(ref(storage, params.storagePath));
+    } catch {
+      // Fall through to standard error below
+    }
+  }
+
+  const errBody = resp ? ((await resp.json().catch(() => ({}))) as { error?: string }) : {};
+  throw new Error(errBody.error || `Unable to access "${params.displayName}".`);
 }
 
 /**
- * Cleans up an old private file on the Node.js server after slot replacement.
+ * Cleans up an old private file after slot replacement.
  */
 export async function cleanupReplacedDocumentFile(params: {
   clientId: string;
@@ -439,4 +525,6 @@ export async function cleanupReplacedDocumentFile(params: {
       oldStoragePath: params.oldStoragePath,
     }),
   }).catch(() => undefined);
+
+  await deleteObject(ref(storage, params.oldStoragePath)).catch(() => undefined);
 }

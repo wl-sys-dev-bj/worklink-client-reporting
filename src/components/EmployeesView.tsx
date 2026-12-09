@@ -35,7 +35,6 @@ export function EmployeesView({
   const [employeeId, setEmployeeId] = useState('');
   const [employeeName, setEmployeeName] = useState('');
   const [loginEmail, setLoginEmail] = useState('');
-  const [accountPassword, setAccountPassword] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -47,7 +46,6 @@ export function EmployeesView({
     setEmployeeId('');
     setEmployeeName('');
     setLoginEmail('');
-    setAccountPassword('');
     setFormError(null);
     setModalOpen(true);
   };
@@ -57,7 +55,6 @@ export function EmployeesView({
     setEmployeeId(invite.employeeId);
     setEmployeeName(invite.employeeName);
     setLoginEmail(invite.email);
-    setAccountPassword('');
     setFormError(null);
     setModalOpen(true);
   };
@@ -78,10 +75,6 @@ export function EmployeesView({
       setFormError('Enter a valid login email address for provisioning the employee account.');
       return;
     }
-    if (accountPassword.trim() && accountPassword.trim().length < 6) {
-      setFormError('Password must be at least 6 characters long if provided.');
-      return;
-    }
 
     setSaving(true);
     try {
@@ -93,7 +86,6 @@ export function EmployeesView({
           employeeName,
           email: loginEmail,
           active: editingInvite.active,
-          newPassword: accountPassword.trim() || undefined,
           reasonSummary: `Updated employee ${editingInvite.employeeId} -> ${normalizeEmployeeId(employeeId)} (${employeeName.trim()})`,
         });
         onToast('success', 'Employee profile updated and recorded in audit log.');
@@ -102,13 +94,10 @@ export function EmployeesView({
           employeeId,
           employeeName,
           email: loginEmail,
-          initialPassword: accountPassword.trim() || undefined,
         });
         onToast(
           'success',
-          accountPassword.trim()
-            ? `Provisioned ${normalizeEmployeeId(employeeId)} with direct password login.`
-            : `Provisioned ${normalizeEmployeeId(employeeId)}. They can activate their account at sign-in.`,
+          `Provisioned ${normalizeEmployeeId(employeeId)}. They can now sign in with ${loginEmail.trim().toLowerCase()}.`,
         );
       }
       setModalOpen(false);
@@ -251,7 +240,7 @@ export function EmployeesView({
                           <span className="text-emerald-700 font-medium">Active</span>
                         ) : (
                           <span className="text-amber-700 font-medium">
-                            Provisioned (Awaiting Activation)
+                            Provisioned (Awaiting Sign-In)
                           </span>
                         )}
                       </td>
@@ -393,29 +382,8 @@ export function EmployeesView({
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                   required
                 />
-              </div>
-
-              <div>
-                <label htmlFor="emp-password" className="block text-sm font-medium text-slate-700 mb-1">
-                  {editingInvite
-                    ? 'Reset Password (Optional)'
-                    : 'Initial Password (Optional, min 6 chars)'}
-                </label>
-                <input
-                  id="emp-password"
-                  type="password"
-                  autoComplete="new-password"
-                  value={accountPassword}
-                  onChange={(e) => setAccountPassword(e.target.value)}
-                  placeholder={
-                    editingInvite
-                      ? 'Leave blank to keep current password'
-                      : 'Leave blank to let staff set password at activation'
-                  }
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-                />
                 <p className="mt-1 text-xs text-slate-500">
-                  Stored securely as a salted cryptographic hash in internal SQLite.
+                  Bound automatically on first verified Firebase sign-in (Google or Email).
                 </p>
               </div>
 
